@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QA Intelligence Agent - OTT</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><span></span></div>
+      <div>
+        <h1>QA Intelligence Agent</h1>
+        <p class="subtitle">Requirements &rarr; coverage gaps &rarr; risk &rarr; missing test cases</p>
+      </div>
+    </div>
+    <div id="mode-banner" class="mode-banner" role="status"></div>
+  </header>
+
+  <nav id="tabs" class="tabs" role="tablist" aria-label="Sections"></nav>
+
+  <main>
+    <section id="panel-data" class="panel" hidden></section>
+    <section id="panel-story" class="panel" hidden></section>
+    <section id="panel-change" class="panel" hidden></section>
+    <section id="panel-results" class="panel" hidden></section>
+  </main>
+
+  <footer class="app-footer">
+    <span>Runs only on this computer (127.0.0.1). Your draft stays in this browser until you clear it.</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

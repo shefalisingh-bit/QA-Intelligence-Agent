@@ -1,0 +1,160 @@
+{
+  "_comment": "Curated OTT domain knowledge used by the RAG layer. Extend it with client-specific failure patterns.",
+  "moduleCriticality": {
+    "playback": 5,
+    "player": 5,
+    "streaming": 5,
+    "drm": 5,
+    "payment": 5,
+    "billing": 5,
+    "subscription": 5,
+    "entitlement": 5,
+    "authentication": 4,
+    "login": 4,
+    "download": 4,
+    "live": 4,
+    "ads": 4,
+    "parental": 4,
+    "search": 3,
+    "recommendation": 3,
+    "profile": 3,
+    "notification": 2,
+    "settings": 2
+  },
+  "dimensions": {
+    "device": ["Android mobile", "iOS mobile", "Web browser", "Smart TV", "Fire TV or Roku"],
+    "plan": ["Free tier", "Premium subscriber", "Expired subscription", "Trial user"],
+    "region": ["Home region", "Restricted region", "Roaming user"],
+    "network": ["Stable Wi-Fi", "Throttled 3G", "Network switch Wi-Fi to cellular", "Offline"],
+    "drm": ["Widevine", "FairPlay", "PlayReady"]
+  },
+  "dimensionKeywords": {
+    "device": ["device", "android", "ios", "iphone", "ipad", "tv", "roku", "firestick", "browser", "web", "mobile", "tablet", "chromecast"],
+    "plan": ["plan", "subscription", "subscriber", "premium", "free", "tier", "trial", "pack", "entitlement"],
+    "region": ["region", "country", "territory", "geo", "locale", "language", "roaming"],
+    "network": ["network", "bandwidth", "buffer", "wifi", "cellular", "offline", "bitrate", "latency", "connection", "stream"],
+    "drm": ["drm", "widevine", "fairplay", "playready", "license", "encrypted"]
+  },
+  "blindSpots": [
+    {
+      "id": "BS-01",
+      "area": "playback",
+      "title": "Resume position across devices",
+      "keywords": ["resume", "continue watching", "playback position", "watch history", "progress", "device"],
+      "steps": ["Start a title on device A and stop at a known position", "Open the same title on device B with the same profile"],
+      "expected": "Playback offers resume within 5 seconds of the last position on device B."
+    },
+    {
+      "id": "BS-02",
+      "area": "entitlement",
+      "title": "Concurrent stream limit enforcement",
+      "keywords": ["concurrent", "simultaneous", "stream limit", "screens", "plan", "device limit"],
+      "steps": ["Start streams up to the plan limit", "Start one more stream on another device"],
+      "expected": "The extra stream is blocked with a clear limit message and existing streams continue uninterrupted."
+    },
+    {
+      "id": "BS-03",
+      "area": "drm",
+      "title": "Offline download licence expiry",
+      "keywords": ["download", "offline", "licence", "license", "expiry", "drm", "expire"],
+      "steps": ["Download a title", "Advance device date beyond licence validity", "Try to play offline"],
+      "expected": "Playback is blocked with a licence-expired message and the download can be renewed once online."
+    },
+    {
+      "id": "BS-04",
+      "area": "subscription",
+      "title": "Plan upgrade or downgrade during active playback",
+      "keywords": ["upgrade", "downgrade", "plan change", "subscription", "playback", "quality"],
+      "steps": ["Start playback on a premium plan", "Downgrade the plan from another device", "Observe the active stream and the next playback"],
+      "expected": "The active stream is not corrupted and the next playback respects the new plan entitlements."
+    },
+    {
+      "id": "BS-05",
+      "area": "playback",
+      "title": "Network switch and adaptive bitrate recovery",
+      "keywords": ["network", "wifi", "cellular", "bitrate", "buffer", "adaptive", "stream", "playback"],
+      "steps": ["Start playback on Wi-Fi", "Switch to cellular or throttle bandwidth", "Restore the network"],
+      "expected": "Playback continues with at most one rebuffer, adapts the bitrate down, and recovers the quality after restore."
+    },
+    {
+      "id": "BS-06",
+      "area": "playback",
+      "title": "Subtitle and audio track switching during playback",
+      "keywords": ["subtitle", "caption", "audio", "language", "track", "dub", "sync"],
+      "steps": ["Start playback", "Switch subtitle language and audio track mid-stream", "Seek forward and backward"],
+      "expected": "Tracks switch without restarting playback and subtitles stay in sync after seeking."
+    },
+    {
+      "id": "BS-07",
+      "area": "ads",
+      "title": "Ad break behaviour on seek and resume",
+      "keywords": ["ads", "ad break", "advert", "seek", "resume", "skip", "free tier"],
+      "steps": ["Play ad-supported content", "Seek past an ad break", "Pause during an ad and resume"],
+      "expected": "Skipped ad breaks are shown once on return, ads cannot be bypassed by seeking, and playback resumes after the ad."
+    },
+    {
+      "id": "BS-08",
+      "area": "live",
+      "title": "Live event across time zones and daylight saving",
+      "keywords": ["live", "event", "schedule", "timezone", "time zone", "catch up", "start time"],
+      "steps": ["Set the device to different time zones", "Open the live event listing before, during and after the event"],
+      "expected": "Start times display in the local time zone and catch-up becomes available after the event ends."
+    },
+    {
+      "id": "BS-09",
+      "area": "parental",
+      "title": "Parental control and age rating PIN bypass",
+      "keywords": ["parental", "pin", "age rating", "kids", "restricted", "profile", "certificate"],
+      "steps": ["Set a restriction on a profile", "Try to open restricted content via search, deep link and recommendations"],
+      "expected": "Restricted content requires the PIN on every entry point and is hidden from kids profiles."
+    },
+    {
+      "id": "BS-10",
+      "area": "payment",
+      "title": "Payment failure, retry and renewal grace period",
+      "keywords": ["payment", "renewal", "billing", "card", "retry", "grace", "failed", "subscription"],
+      "steps": ["Simulate a failed renewal payment", "Attempt playback during the grace period", "Retry with a valid method"],
+      "expected": "Access follows the grace-period rules, the user is notified of the failure and a successful retry restores the plan."
+    },
+    {
+      "id": "BS-11",
+      "area": "authentication",
+      "title": "Session and token expiry across devices",
+      "keywords": ["login", "session", "token", "expire", "logout", "device", "sign in", "authentication"],
+      "steps": ["Sign in on two devices", "Expire or revoke the token on one device", "Perform an action on both devices"],
+      "expected": "The revoked device is signed out with a clear prompt and the other device is unaffected."
+    },
+    {
+      "id": "BS-12",
+      "area": "entitlement",
+      "title": "Content availability by region and rights window",
+      "keywords": ["region", "geo", "territory", "rights", "availability", "expired", "licence", "catalog"],
+      "steps": ["Open a title as a user in an allowed region and in a restricted region", "Check a title just before and after its availability end date"],
+      "expected": "The title is playable only inside its region and availability window and is hidden or blocked otherwise."
+    },
+    {
+      "id": "BS-13",
+      "area": "search",
+      "title": "Search with empty results, typos and localised queries",
+      "keywords": ["search", "query", "results", "typo", "language", "filter", "suggestion"],
+      "steps": ["Search with a misspelled title", "Search a term with no results", "Search in a regional language"],
+      "expected": "Typos return corrected suggestions, empty results show an empty state with alternatives and localised queries return matches."
+    },
+    {
+      "id": "BS-14",
+      "area": "accessibility",
+      "title": "Accessibility of player and navigation",
+      "keywords": ["accessibility", "screen reader", "caption", "focus", "voiceover", "talkback", "contrast", "remote"],
+      "steps": ["Navigate the player and home screen using a screen reader or remote only", "Enable captions and check contrast"],
+      "expected": "Every control is reachable and announced, focus order is logical and captions are available and readable."
+    },
+    {
+      "id": "BS-15",
+      "area": "notification",
+      "title": "Push notification deep link when logged out or entitlement missing",
+      "keywords": ["notification", "push", "deep link", "link", "open", "login", "entitlement"],
+      "steps": ["Tap a content notification while logged out", "Tap the same notification as a free-tier user for premium content"],
+      "expected": "The user is routed to sign in or upgrade and lands on the intended title afterwards."
+    }
+  ]
+}

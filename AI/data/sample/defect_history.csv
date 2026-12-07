@@ -1,0 +1,11 @@
+defect_id,module,severity,summary,root_cause,release
+DEF-101,Subscription,Critical,Premium plan not activated after a successful card payment,Payment gateway webhook timeout,2.4
+DEF-102,Subscription,High,Duplicate charge when the user retries a failed payment,Missing idempotency key on retry,2.4
+DEF-103,Playback,High,Player freezes when seeking beyond the buffered range on Smart TV,Seek handler does not flush the buffer,2.4
+DEF-104,Playback,Critical,Playback fails with a DRM licence error after switching from Wi-Fi to cellular,Licence request not retried after network change,2.3
+DEF-105,Authentication,High,Account locked after 3 failed attempts instead of 5,Wrong threshold configured,2.3
+DEF-106,Downloads,Medium,Downloaded title still plays after the licence has expired,Licence expiry not checked offline,2.3
+DEF-107,Live,Medium,Live event start time shown in UTC for users in a different time zone,Time zone conversion missing,2.2
+DEF-108,Search,Low,Search suggestions ignore typos in regional languages,Fuzzy matching only configured for English,2.2
+DEF-109,Playback,Medium,Resume position resets to the start on iOS after an app update,Position stored in a cache that is cleared on update,2.4
+DEF-110,Parental Control,High,Restricted title reachable through a deep link without PIN,Deep link bypasses the PIN check,2.4

@@ -1,0 +1,23 @@
+tc_id,title,steps,expected_result,module,priority,linked_req,last_status
+TC-001,Verify playback starts on Wi-Fi,"1. Open the app on Android over Wi-Fi 2. Sign in 3. Select a movie 4. Tap Play",Playback starts within 3 seconds,Playback,P1,REQ-001,Pass
+TC-002,Verify pause and resume of video,"1. Start playback 2. Tap Pause 3. Tap Play",Video pauses and resumes from the same position,Playback,P1,REQ-001,Pass
+TC-003,Seek to any position using the seek bar,"1. Start playback 2. Drag the seek bar to 50 percent",Playback jumps to the selected position within 2 seconds,Playback,P2,,Fail
+TC-004,Verify buffering indicator on slow network,"1. Throttle the network to 3G 2. Start playback",Buffering indicator is displayed when buffering exceeds 2 seconds,Playback,P2,REQ-001,Not Run
+TC-005,Resume watching from last position,"1. Watch a title for 10 minutes 2. Close the app 3. Reopen and tap the title",Playback resumes within 5 seconds of the last watched position,Playback,P2,REQ-002,Pass
+TC-006,Verify Continue Watching row,"1. Partially watch two titles 2. Open the home screen",Continue Watching row lists partially watched titles with a progress bar,Playback,P2,REQ-002,Pass
+TC-007,Login with valid user credentials,"1. Open the app 2. Enter valid email and password 3. Tap Sign in",User is signed in and lands on the home screen,Authentication,P1,REQ-003,Pass
+TC-008,Login with invalid password,"1. Open the app 2. Enter valid email and wrong password 3. Tap Sign in",Error shown as expected,Authentication,P1,REQ-003,Pass
+TC-009,Login with valid user credentials,"1. Open the app 2. Enter valid email and password 3. Tap Sign in",User is signed in successfully,Authentication,P2,,Pass
+TC-010,Purchase Premium plan using card,"1. Open Plans 2. Select Premium 3. Pay with a test card",Premium plan is activated and a confirmation is shown,Subscription,P1,REQ-004,Fail
+TC-011,Purchase Premium plan using UPI,"1. Open Plans 2. Select Premium 3. Pay with a test UPI ID",Payment succeeds and the Premium plan is activated,Subscription,P1,REQ-004,Not Run
+TC-012,Failed card payment shows the reason,"1. Open Plans 2. Select Premium 3. Pay with a declined test card",Failure reason is displayed and the user can retry the payment,Subscription,P1,REQ-004,Fail
+TC-013,Download a title as a Premium user,"1. Sign in as Premium 2. Open a title 3. Tap Download",Title downloads and is playable offline,Downloads,P2,REQ-005,Pass
+TC-014,Download pauses when network is lost,"1. Start a download 2. Turn off the network 3. Turn the network on",Works fine,Downloads,P2,REQ-005,Pass
+TC-015,Search for a movie by title,"1. Open Search 2. Type a movie title",Matching titles are listed in the results,Search,P3,REQ-006,Pass
+TC-016,Search with an empty query,"1. Open Search 2. Tap the search button with no text",,Search,P4,REQ-006,Pass
+TC-017,Kids profile shows only rated content,"1. Switch to the Kids profile 2. Browse the home screen",Only titles rated U or 7+ are visible in the Kids profile,Parental Control,P2,REQ-007,Pass
+TC-018,Enter wrong PIN three times,"1. Open a restricted title 2. Enter a wrong PIN three times",PIN entry is locked for 15 minutes after three wrong attempts,Parental Control,P2,REQ-007,Not Run
+TC-019,Verify live event start time,"1. Open the live events list 2. Check the start time of an event",Start time is displayed in the user's local time zone,Live,P2,REQ-010,Pass
+TC-020,Select video quality in settings,"1. Open Settings 2. Select High quality 3. Play a title",Selected quality is applied to the next playback,Settings,P4,REQ-011,Pass
+TC-021,Verify app logo on the launch screen,"1. Launch the app",Logo is displayed on the launch screen,General,P4,,Pass
+TC-022,Verify refund policy link,"1. Open Plans 2. Tap the refund policy link",Link opens the refund policy page,Subscription,P4,REQ-099,Pass
