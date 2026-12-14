@@ -11,7 +11,7 @@
   const SCHEMA = {
     requirements: {
       label: "Requirements",
-      hint: "Nothing is listed until you pick a story or search. Separate acceptance criteria with a semicolon or a new line.",
+      hint: "Use Import Word to upload your user story documents (.docx or .doc), one story per document. Nothing is listed until you pick a story or search. Separate acceptance criteria with a semicolon or a new line.",
       idKey: "req_id",
       idPrefix: "REQ-",
       defaults: { priority: "P3" },
@@ -68,7 +68,7 @@
     out: null, // drafts from the last run (see "drafted test cases")
     change: { fields: { reqId: "", description: "", acceptanceCriteria: "" }, running: false, error: "", result: null, out: null },
     feedback: emptyFeedback(),
-    view: { results: "overview", change: "changes", rtm: "all", story: "", caseQuery: "", req: "", reqQuery: "", storyQuery: "", draftType: "all" }, // An empty story or req pick shows nothing until the user filters. storyQuery filters drafted cases on the User Story tab.
+    view: { results: "overview", change: "changes", rtm: "all", story: "", caseQuery: "", req: "", reqQuery: "", storyQuery: "", draftType: "all", savedStory: "", showIssues: false }, // An empty story or req pick shows nothing until the user filters. storyQuery filters drafted cases on the User Story tab. showIssues is off until the user asks to check.
     bot: { messages: [], input: "", fields: { module: "", platform: "", priority: "" }, running: false },
     defectEdits: {}, // defect draft id -> { severity, actualResult } typed by the user
     story: { fields: { story: "", acceptanceCriteria: "", module: "", platform: "", priority: "P3" }, running: false, error: "", out: null, derived: false, criteria: [], requirement: null },
@@ -143,6 +143,40 @@
   function saveDraft() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(writeDraft, 300);
+    clearTimeout(workspaceTimer);
+    workspaceTimer = setTimeout(() => saveWorkspace(), 1500);
+  }
+
+  // A second copy of the stories and test cases is kept on this computer (AI/data/saved), so they survive a cleared
+  // or different browser. It is never sent anywhere else and is not written before the saved copy has been read.
+  let workspaceTimer = null;
+  let workspaceReady = false;
+  const savedNote = (text) => {
+    const el = $("saved-note");
+    if (el) el.textContent = text;
+  };
+  async function saveWorkspace() {
+    if (!workspaceReady) return;
+    clearTimeout(workspaceTimer);
+    const { requirements, testCases, executions } = state.data;
+    try {
+      // Once the saved copy has been read, an empty workspace means the user cleared everything on purpose.
+      const result = await api("/api/workspace", { requirements, testCases, executions, clear: !requirements.length && !testCases.length && !executions.length });
+      if (result.saved) {
+        const at = new Date(result.savedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        savedNote(`Saved at ${at}: ${result.counts.requirements} stories, ${result.counts.testCases} test cases.`);
+      } else {
+        savedNote("");
+      }
+    } catch (error) {
+      savedNote(`Not saved to this computer: ${error.message}`);
+    }
+  }
+  // The Save button and the save-selected-test-cases button: write everything now instead of waiting.
+  function saveNow() {
+    clearTimeout(saveTimer);
+    writeDraft();
+    return saveWorkspace();
   }
   // Do not lose edits made in the last 300 ms when the tab is reloaded or closed.
   window.addEventListener("pagehide", writeDraft);
@@ -250,7 +284,7 @@
     });
     nav.append(
       h("span", { class: "spacer" }),
-      h("button", { class: "btn", onclick: loadSample }, "Load sample data"),
+      h("button", { class: "btn", id: "save-button", title: "Save your stories and test cases now", onclick: saveNow }, "Save"),
       h("button", { class: "btn danger", onclick: clearAll }, "Clear all"),
       h("button", { class: "btn primary", id: "run-button", onclick: runAgent, disabled: state.running }, state.running ? "Running..." : "Run QA Agent")
     );
@@ -666,8 +700,27 @@
     refreshDatalists();
     const rows = state.data[table];
 
-    const fileInput = h("input", { type: "file", accept: ".csv,.xlsx,text/csv", hidden: true, id: "import-file" });
-    fileInput.addEventListener("change", () => importCsv(table, fileInput));
+    // User stories come from Word documents (several at once); the other tables still import CSV or Excel.
+    const fromWord = table === "requirements";
+    const fileInput = fromWord
+      ? h("input", { type: "file", accept: ".docx,.doc,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document", multiple: true, hidden: true, id: "import-file" })
+      : h("input", { type: "file", accept: ".csv,.xlsx,text/csv", hidden: true, id: "import-file" });
+    fileInput.addEventListener("change", () => (fromWord ? importWord(fileInput) : importCsv(table, fileInput)));
+
+    // Shown only when the user asks. It stays off after a story is picked or a search is typed.
+    const issuesToggle = h(
+      "button",
+      {
+        class: "btn link",
+        id: "check-issues",
+        type: "button",
+        onclick: () => {
+          state.view.showIssues = !state.view.showIssues;
+          rerender();
+        },
+      },
+      state.view.showIssues ? "Hide issues" : "Check for issues"
+    );
 
     const grid = h(
       "table",
@@ -691,6 +744,7 @@
     const cases = table === "testCases" && rows.length ? renderTestCases(spec, rows) : null;
     const stories = table === "requirements" && rows.length ? renderRequirements(spec, rows) : null;
     const custom = cases || stories;
+    if (custom) custom.filterBar.append(issuesToggle);
 
     panel.replaceChildren(
       h("h2", {}, spec.label),
@@ -699,17 +753,18 @@
         "div",
         { class: "toolbar" },
         h("button", { class: "btn primary", onclick: () => addRow(table) }, "+ Add row"),
-        h("button", { class: "btn", onclick: () => fileInput.click() }, "Import CSV / Excel"),
+        h("button", { class: "btn", id: "import-button", title: fromWord ? "Choose one or more Word (.docx or .doc) files. Each file is saved as a user story." : "", onclick: () => fileInput.click() }, fromWord ? "Import Word" : "Import CSV / Excel"),
         h("button", { class: "btn", onclick: () => exportCsv(table) }, "Export CSV"),
         h("span", { class: "spacer" }),
+        custom ? "" : issuesToggle,
         h("button", { class: "btn danger", onclick: () => clearTable(table) }, "Clear table"),
         fileInput
       ),
-      // The picker sits above the warnings so it stays in view however many warnings there are.
+      // The picker sits above the optional issues list. The check control lives in the filter bar when there is one.
       custom ? custom.filterBar : "",
       h("div", { id: "issues-box" }),
       rows.length && !custom ? h("div", { class: "grid-meta" }, h("span", { class: "row-count" }, `${rows.length} ${rows.length === 1 ? "row" : "rows"}`), h("span", { class: "muted" }, "Changes save automatically in this browser.")) : "",
-      rows.length ? (custom ? custom.board : h("div", { class: "table-wrap" }, grid)) : h("div", { class: "empty-state" }, `No ${spec.label.toLowerCase()} yet. Add a row, import a CSV, or load the sample data.`)
+      rows.length ? (custom ? custom.board : h("div", { class: "table-wrap" }, grid)) : h("div", { class: "empty-state" }, fromWord ? "No user stories yet. Add a row, or use Import Word to upload your story documents (.docx or .doc)." : `No ${spec.label.toLowerCase()} yet. Add a row or import a CSV / Excel file.`)
     );
     updateValidationUI();
   }
@@ -733,19 +788,24 @@
     });
     const box = $("issues-box");
     if (!box) return;
+    if (!state.view.showIssues) {
+      box.replaceChildren();
+      return;
+    }
     const problems = errors[state.tab];
     const notes = warnings[state.tab];
+    const hide = h("button", { class: "btn link", id: "hide-issues", type: "button", onclick: () => { state.view.showIssues = false; rerender(); } }, "Hide");
     if (!problems.length && !notes.length) {
-      box.replaceChildren();
+      box.replaceChildren(h("div", { class: "issues" }, h("div", { class: "issues-head" }, h("span", {}, "No issues found."), hide)));
       return;
     }
     box.replaceChildren(
       h(
         "div",
         { class: "issues" },
-        problems.length ? h("strong", {}, "Fix before running:") : null,
+        h("div", { class: "issues-head" }, h("strong", {}, problems.length ? "Fix before running:" : "Heads up:"), hide),
         problems.length ? h("ul", {}, problems.slice(0, 8).map((m) => h("li", {}, m))) : null,
-        notes.length ? h("strong", {}, "Heads up:") : null,
+        notes.length && problems.length ? h("strong", {}, "Heads up:") : null,
         notes.length ? h("ul", {}, notes.slice(0, 8).map((m) => h("li", {}, m))) : null
       )
     );
@@ -800,6 +860,7 @@
     state.feedback = emptyFeedback();
     state.bot.messages = [];
     saveDraft();
+    saveWorkspace(); // clearing on purpose also empties the saved copy on this computer
     render();
   }
 
@@ -811,6 +872,12 @@
       payload = await response.json();
     } catch (error) {
       // Non-JSON response; handled below.
+    }
+    if (response.status === 404 && path.startsWith("/api/")) {
+      // Every route the page calls exists in this version, so a 404 means the server was started before it was updated.
+      const error = new Error(`The QA Intelligence Agent server on this computer is out of date (it has no ${path}). Close its window, start it again with the desktop shortcut, then reload this page.`);
+      error.outdated = true;
+      throw error;
     }
     if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
     return payload;
@@ -867,17 +934,91 @@
     URL.revokeObjectURL(url);
   }
 
-  async function loadSample() {
-    const hasData = DATA_TABLES.some((t) => state.data[t].length);
-    if (hasData && !confirm("Replace what you have entered with the sample data?")) return;
+  // The built-in dummy stories and test cases (AI/data/sample) are no longer offered. An earlier version let people load
+  // them, so drop any row that is identical to a sample row. Rows the user typed or imported are never touched.
+  async function removeSampleRows() {
+    let sample;
     try {
-      const sample = await api("/api/sample");
-      DATA_TABLES.forEach((t) => (state.data[t] = normalizeRows(t, sample[t])));
+      sample = await api("/api/sample");
+    } catch (error) {
+      return 0;
+    }
+    const key = (a, b) => `${String(a || "").trim()}|${String(b || "").replace(/\s+/g, " ").trim()}`;
+    const dummyStories = new Set((sample.requirements || []).map((r) => key(r.req_id, r.description)));
+    const dummyCases = new Set((sample.testCases || []).map((r) => key(r.tc_id, r.title)));
+    const before = state.data.requirements.length + state.data.testCases.length + state.data.executions.length;
+    state.data.requirements = state.data.requirements.filter((r) => !dummyStories.has(key(r.req_id, r.description)));
+    const removedCases = new Set(state.data.testCases.filter((r) => dummyCases.has(key(r.tc_id, r.title))).map((r) => r.tc_id.trim()));
+    state.data.testCases = state.data.testCases.filter((r) => !dummyCases.has(key(r.tc_id, r.title)));
+    const remaining = new Set(state.data.testCases.map((r) => r.tc_id.trim()));
+    state.data.executions = state.data.executions.filter((r) => !removedCases.has(r.tc_id.trim()) || remaining.has(r.tc_id.trim()));
+    return before - (state.data.requirements.length + state.data.testCases.length + state.data.executions.length);
+  }
+
+  // ---------- Word import: one document is one user story ----------
+  const normText = (text) => String(text || "").toLowerCase().replace(/\s+/g, " ").trim();
+
+  async function importWord(input) {
+    const files = Array.from(input.files || []);
+    input.value = "";
+    if (!files.length) return;
+    const added = [];
+    const updated = [];
+    const problems = [];
+    let unchanged = 0;
+    for (const file of files) {
+      if (!/\.docx?$/i.test(file.name)) {
+        problems.push(`${file.name}: only Word .docx or .doc files can be imported.`);
+        continue;
+      }
+      if (file.size > 15 * 1024 * 1024) {
+        problems.push(`${file.name}: larger than 15 MB.`);
+        continue;
+      }
+      try {
+        const { stories, skipped } = await api("/api/import-docx", { files: [{ name: file.name, fileBase64: toBase64(await file.arrayBuffer()) }] });
+        skipped.forEach((s) => problems.push(`${s.file}: ${s.reason}`));
+        stories.forEach((story) =>
+          normalizeRows("requirements", story.rows).forEach((row) => {
+            const id = row.req_id.trim().toLowerCase();
+            // The same story uploaded again (same id, or same wording) updates the saved one instead of duplicating it.
+            const same = state.data.requirements.find((r) => (id && r.req_id.trim().toLowerCase() === id) || normText(r.description) === normText(row.description));
+            if (same) {
+              if (normText(same.description) === normText(row.description) && normText(same.acceptance_criteria) === normText(row.acceptance_criteria)) {
+                unchanged++;
+                return;
+              }
+              same.description = row.description;
+              same.acceptance_criteria = row.acceptance_criteria;
+              if (row.module) same.module = row.module;
+              if (!same.platform) same.platform = row.platform;
+              updated.push(same.req_id);
+              return;
+            }
+            if (!row.req_id.trim()) row.req_id = nextStoryReqId();
+            state.data.requirements.push(row);
+            added.push(row.req_id);
+          })
+        );
+      } catch (error) {
+        if (error.outdated) {
+          // The same message would repeat for every file; say it once.
+          alert(`Nothing was imported.\n\n${error.message}`);
+          return;
+        }
+        problems.push(`${file.name}: ${error.message}`);
+      }
+    }
+    if (added.length || updated.length) {
       saveDraft();
       render();
-    } catch (error) {
-      alert(`Could not load the sample data: ${error.message}`);
+      saveNow();
     }
+    const lines = [`Word import: ${added.length} new ${added.length === 1 ? "story" : "stories"} saved${updated.length ? `, ${updated.length} updated` : ""}${unchanged ? `, ${unchanged} already saved` : ""}.`];
+    if (added.length) lines.push(`New: ${added.join(", ")}`);
+    if (problems.length) lines.push("", "Could not import:", ...problems);
+    if (added.length || updated.length) lines.push("", "Next: open the User Story tab and generate test cases for them.");
+    alert(lines.join("\n"));
   }
 
   // ---------- run + results ----------
@@ -1003,7 +1144,20 @@
   // Add drafted test cases (type "New") to the Test Cases tab. They start as "Not Run" so they show up as work to do.
   function addDrafts(src, onlyIds) {
     const allow = onlyIds ? new Set(onlyIds) : null;
-    const drafts = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.added.has(s.id) && !src.rejected.has(s.id) && (!allow || allow.has(s.id)));
+    const picked = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.added.has(s.id) && !src.rejected.has(s.id) && (!allow || allow.has(s.id)));
+    // A case with the same title under the same story is already saved, so saving twice never duplicates it.
+    const caseKey = (req, title) => `${String(req || "").trim().toLowerCase()}|${String(title || "").replace(/\s+/g, " ").trim().toLowerCase()}`;
+    const existing = new Map(state.data.testCases.map((r) => [caseKey(r.linked_req, r.title), r.tc_id]));
+    const drafts = [];
+    src.skipped = 0;
+    picked.forEach((s) => {
+      const same = existing.get(caseKey(s.linkedReq, view(src, s).title));
+      if (!same) return drafts.push(s);
+      src.added.add(s.id);
+      src.ids[s.id] = same;
+      src.editing.delete(s.id);
+      src.skipped++;
+    });
     const ids = nextTcIds(drafts.length);
     drafts.forEach((s, i) => {
       const v = view(src, s);
@@ -1129,8 +1283,9 @@
       { class: "toolbar" },
       h("button", { class: "btn primary", onclick: () => {
         const n = addDrafts(src, hiddenSearch ? selectable.map((s) => s.id) : null);
-        redraw(src, `${n} test case(s) added to the Test Cases tab. Run the agent again to refresh coverage.`);
-      } }, "Add selected to Test Cases (", h("span", { "data-pick-count": "New", "data-pick-ids": hiddenSearch ? selectable.map((s) => s.id).join(",") : false }, "0"), ")"),
+        redraw(src, `${n} test case(s) saved to the Test Cases tab under their stories${src.skipped ? ` (${src.skipped} already saved, not repeated)` : ""}. They are kept in this browser and on this computer. Run the agent again to refresh coverage.`);
+        saveNow();
+      } }, "Save selected to Test Cases (", h("span", { "data-pick-count": "New", "data-pick-ids": hiddenSearch ? selectable.map((s) => s.id).join(",") : false }, "0"), ")"),
       h("button", { class: "btn", onclick: () => {
         selectable.forEach((s) => src.picked.add(s.id));
         redraw(src, src.notice);
@@ -1605,6 +1760,85 @@
     render();
   }
 
+  // Draft test cases for stories already saved in the Requirements tab: one story, or all of them. The drafts are
+  // only for review; nothing reaches the Test Cases tab until the user saves them.
+  async function generateForSaved(pick) {
+    const s = state.story;
+    if (s.running || !pick) return;
+    const stories = filledRows("requirements").filter((r) => pick === "all" || r.req_id.trim() === pick);
+    if (!stories.length) return;
+    s.running = true;
+    s.error = "";
+    s.out = null;
+    s.progress = "";
+    render();
+    const suggestions = [];
+    const failed = [];
+    for (let i = 0; i < stories.length; i++) {
+      const row = stories[i];
+      const reqId = row.req_id.trim();
+      s.progress = `Drafting story ${i + 1} of ${stories.length}: ${reqId}`;
+      render();
+      if (!/^[A-Za-z0-9_.-]{1,40}$/.test(reqId)) {
+        failed.push(`${reqId}: use only letters, digits, "-", "_" or "." in the story id.`);
+        continue;
+      }
+      try {
+        const result = await api("/api/story", { story: row.description, acceptanceCriteria: row.acceptance_criteria, module: row.module, platform: row.platform, priority: row.priority, reqId, testCases: filledRows("testCases"), rejectedTitles: state.feedback.rejectedTitles });
+        // Draft ids restart for every story, so they are prefixed with the story id to stay unique.
+        result.suggestions.forEach((x) => suggestions.push({ ...x, id: `${reqId}:${x.id}`, linkedReq: reqId }));
+      } catch (error) {
+        failed.push(`${reqId}: ${error.message}`);
+      }
+    }
+    state.feedback.shown += suggestions.length;
+    s.requirement = null;
+    s.error = failed.join("\n");
+    s.out = {
+      batch: stories.length,
+      suggestions,
+      picked: new Set(suggestions.map((x) => x.id)),
+      added: new Set(),
+      ids: {},
+      notice: "",
+      edited: {},
+      rejected: new Set(),
+      editing: new Set(),
+      onAdd: () => {}, // the stories are already saved in the Requirements tab
+    };
+    state.view.storyQuery = "";
+    state.view.draftType = "all";
+    s.running = false;
+    s.progress = "";
+    render();
+  }
+
+  function savedStoriesPicker() {
+    const stories = filledRows("requirements").filter((r) => r.req_id.trim());
+    if (!stories.length) return h("p", { class: "hint" }, "No saved stories yet. Upload your Word documents with Import Word on the Requirements tab, or paste a new story below.");
+    const counts = new Map();
+    state.data.testCases.forEach((r) => linkIds(r.linked_req).forEach((id) => counts.set(id, (counts.get(id) || 0) + 1)));
+    const options = [{ value: "", label: "Select a saved story" }, { value: "all", label: `All saved stories (${stories.length})` }];
+    stories.forEach((r) => {
+      const id = r.req_id.trim();
+      options.push({ value: id, label: `${id}${r.module ? ` - ${r.module}` : ""} (${counts.get(id) || 0} test cases saved)` });
+    });
+    if (!options.some((o) => o.value === state.view.savedStory)) state.view.savedStory = "";
+    const pick = h("select", { id: "saved-pick", "aria-label": "Saved story to generate test cases for" }, options.map((o) => h("option", { value: o.value }, o.label)));
+    pick.value = state.view.savedStory;
+    pick.addEventListener("change", () => {
+      state.view.savedStory = pick.value;
+      rerender();
+    });
+    return h(
+      "div",
+      { class: "story-filter" },
+      h("label", { for: "saved-pick" }, "Generate for your saved stories"),
+      pick,
+      h("button", { class: "btn primary", id: "saved-generate", disabled: state.story.running || !state.view.savedStory, onclick: () => generateForSaved(state.view.savedStory) }, state.story.running ? "Generating..." : state.view.savedStory === "all" ? "Generate for all stories" : "Generate test cases")
+    );
+  }
+
   function renderStory() {
     const s = state.story;
     const panel = $("panel-story");
@@ -1625,14 +1859,16 @@
 
     const children = [
       h("h2", {}, "User story to test cases"),
-      h("p", { class: "hint" }, "Paste a new user story. The agent drafts positive, negative, per-platform and OTT-specific test cases. Tick the ones you want and add them to the Test Cases tab."),
+      h("p", { class: "hint" }, "The agent drafts positive, negative, per-platform and OTT-specific test cases for a user story. Pick one of your saved stories (or all of them), or paste a new story. Review the drafts, then save the ones you want to the Test Cases tab, where they sit under their story."),
+      savedStoriesPicker(),
+      h("h3", {}, "Or paste a new user story"),
       field("story", "User story", storyBox),
       field("acceptanceCriteria", "Acceptance criteria (optional)", criteriaBox, "Leave empty and the agent derives them from the story."),
       h("div", { class: "form-grid" }, field("module", "Module", moduleBox), field("platform", "Platforms", platformBox, "Each named platform gets its own test case."), field("priority", "Priority", priorityBox)),
       h("div", { class: "toolbar" }, h("button", { class: "btn primary", id: "story-generate", onclick: () => generateFromStory(), disabled: s.running }, s.running ? "Generating..." : "Generate test cases")),
     ];
-    if (s.error) children.push(h("div", { class: "error-box", role: "alert" }, s.error));
-    if (s.running) children.push(h("p", {}, h("span", { class: "spinner" }), "Drafting test cases..."));
+    if (s.error) children.push(h("div", { class: "error-box", role: "alert", style: "white-space: pre-wrap" }, s.error));
+    if (s.running) children.push(h("p", {}, h("span", { class: "spinner" }), s.progress || "Drafting test cases..."));
     if (s.out) {
       const drafts = s.out.suggestions;
       const types = [...new Set(drafts.map((d) => d.scenarioType).filter(Boolean))];
@@ -1654,8 +1890,8 @@
         h("div", { class: "story-filter" }, h("label", { for: "draft-type" }, "Show drafted cases"), typePick, search),
         draftsSection(s.out, drafts, {
           id: "story",
-          heading: `Test cases drafted from this story (${drafts.length})`,
-          hint: "Tick the ones you want. Adding them also adds this story to the Requirements tab.",
+          heading: s.out.batch ? `Test cases drafted from ${s.out.batch === 1 ? "your story" : `${s.out.batch} of your saved stories`} (${drafts.length})` : `Test cases drafted from this story (${drafts.length})`,
+          hint: s.out.batch ? "Tick the ones you want, then save them. They go to the Test Cases tab under their own story." : "Tick the ones you want. Saving them also adds this story to the Requirements tab.",
           fileName: "story_test_cases.xlsx",
           query: state.view.storyQuery,
           type: state.view.draftType,
@@ -2101,9 +2337,29 @@
   }
 
   // ---------- start ----------
+  // Restore the saved copy from this computer when the browser has nothing (a cleared or different browser),
+  // and drop the old dummy rows. Saving to the computer starts only after this has been read.
+  async function restoreWorkspace() {
+    try {
+      // Always read it first: this also proves the server has the save route before anything is written to it.
+      const saved = await api("/api/workspace");
+      if (saved.data && !filledRows("requirements").length && !filledRows("testCases").length) {
+        DATA_TABLES.forEach((t) => (state.data[t] = normalizeRows(t, saved.data[t])));
+      }
+      await removeSampleRows();
+      workspaceReady = true;
+      writeDraft();
+      render();
+      await saveWorkspace(); // keeps a copy of what this browser already holds
+    } catch (error) {
+      savedNote(`The saved copy on this computer could not be read: ${error.message}`);
+    }
+  }
+
   async function init() {
     loadDraft();
     render();
+    restoreWorkspace();
     try {
       state.status = await api("/api/status");
       renderBanner();

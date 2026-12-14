@@ -169,4 +169,4 @@ function buildWorkbook({ columns, rows, name }) {
   return zipStored(files.map((f) => ({ name: f.name, data: Buffer.from(f.text, "utf8") })));
 }
 
-module.exports = { buildWorkbook, MAX_COLUMNS };
+module.exports = { buildWorkbook, MAX_COLUMNS, zipStored };

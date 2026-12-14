@@ -83,7 +83,11 @@ Test Case Drafter -> Release Planner -> Critic (removes ungrounded output, one r
 
 Local web UI (enter data by hand, import/export CSV, run the agent, view results):
 1. Start - npm run qa:ui (then open http://127.0.0.1:3030; use --port 3031 if the port is taken)
-2. Enter or import data in the Requirements / Test Cases / Execution Results tabs, or press "Load sample data".
+2. Requirements tab: "Import Word" takes one or more .docx or legacy .doc files, one user story per document (a document with several
+   stories is split). User Story tab: pick a saved story (or all of them), review the drafted test cases and press
+   "Save selected to Test Cases"; they are filed under their story in the Test Cases dropdown. Test Cases and Execution
+   Results can also be entered or imported from CSV / Excel. Your stories and test cases are kept in the browser and in
+   a saved copy on this computer (AI/data/saved, not committed); the Save button saves them at once.
 3. Press "Run QA Agent". Under Results, each recommended action has a button: missing test cases are drafted
    straight away and can be added to the Test Cases tab (or downloaded as Excel with the columns S.No, Requirement ID,
    Section, Priority, Platform, Title, Pre condition, Steps, Expected Result), and weak

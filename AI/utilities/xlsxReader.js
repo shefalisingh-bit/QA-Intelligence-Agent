@@ -160,4 +160,5 @@ function readWorkbook(filePath) {
   return readWorkbookBuffer(fs.readFileSync(filePath));
 }
 
-module.exports = { readWorkbook, readWorkbookBuffer };
+// readZipEntries and decodeXml are shared with the .docx reader so both keep the same zip safety limits.
+module.exports = { readWorkbook, readWorkbookBuffer, readZipEntries, decodeXml };

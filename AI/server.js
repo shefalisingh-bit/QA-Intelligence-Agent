@@ -23,6 +23,7 @@ const { createLlmClient } = require("./utilities/llmClient");
 const { draftDefects } = require("./utilities/defectDrafts");
 const { diffCriteria } = require("./utilities/requirementDiff");
 const { buildTraceability } = require("./utilities/traceability");
+const { storiesFromDocx } = require("./utilities/storyDocs");
 const { assessNewStory, portfolioOverview, coverageGaps, failingTests, storyDetail } = require("./utilities/storyRisk");
 const { Bm25Index } = require("./rag/retriever");
 const { splitLines, numbered, shape, statement, splitTrigger } = require("./utilities/testCaseStyle");
@@ -32,7 +33,10 @@ const DEFAULT_PORT = 3030;
 const UI_DIR = path.join(__dirname, "ui");
 const SAMPLE_DIR = path.join(__dirname, "data", "sample");
 const RUNS_DIR = path.join(__dirname, "reports", "runs");
+const SAVED_DIR = path.join(__dirname, "data", "saved"); // the user's own stories and test cases; gitignored
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_DOCX_BODY_BYTES = 25 * 1024 * 1024; // Word files travel as base64 (about 4/3 larger)
+const MAX_DOCX_FILES = 20;
 const MAX_ROWS = 5000;
 const MAX_CELL_LENGTH = 32767; // Excel's own per-cell limit; long requirement write-ups must not be cut off
 
@@ -102,7 +106,7 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     if (!/^application\/json(\s*;|$)/i.test(req.headers["content-type"] || "")) {
       reject(new HttpError(415, "Content-Type must be application/json."));
@@ -112,7 +116,7 @@ function readJsonBody(req) {
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(new HttpError(413, "Request body too large."));
         req.destroy();
         return;
@@ -132,7 +136,8 @@ function readJsonBody(req) {
 
 // Keep only known columns, coerce to trimmed strings, drop fully empty rows, and validate required fields
 // and duplicate ids so one bad row cannot silently corrupt the run.
-function sanitizeTable(name, rows) {
+// strict = false is used for the saved workspace: it cleans the rows but keeps work in progress (blank or duplicate ids).
+function sanitizeTable(name, rows, strict = true) {
   const spec = TABLES[name];
   if (rows === undefined || rows === null) return [];
   if (!Array.isArray(rows)) throw new HttpError(400, `"${name}" must be an array of rows.`);
@@ -147,6 +152,7 @@ function sanitizeTable(name, rows) {
       return out;
     })
     .filter((row) => Object.values(row).some((v) => v !== ""));
+  if (!strict) return clean;
 
   clean.forEach((row, i) => {
     const missing = spec.required.filter((c) => !row[c]);
@@ -701,6 +707,63 @@ function handleImport(body) {
   return result;
 }
 
+// Word documents (.docx, or legacy .doc read directly from its bytes) holding user stories: one document is one story, or several when it contains several.
+// body.files = [{ name, fileBase64 }]. A file that cannot be read is reported in "skipped" and does not stop the others.
+function handleImportDocx(body) {
+  const files = Array.isArray(body.files) ? body.files : [];
+  if (!files.length) throw new HttpError(400, "Choose at least one Word (.docx or .doc) file.");
+  if (files.length > MAX_DOCX_FILES) throw new HttpError(400, `Upload at most ${MAX_DOCX_FILES} Word files at a time.`);
+  const stories = [];
+  const skipped = [];
+  files.forEach((file) => {
+    const name = clip(file && file.name, 200) || "document.doc";
+    try {
+      if (!/\.docx?$/i.test(name)) throw new Error("Only Word .docx or .doc files can be imported.");
+      if (!file || typeof file.fileBase64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(file.fileBase64)) throw new Error("The file is not valid base64.");
+      const rows = canonicalizeRows("requirements", storiesFromDocx(Buffer.from(file.fileBase64, "base64"), name));
+      stories.push({ file: name, rows });
+    } catch (error) {
+      skipped.push({ file: name, reason: error.message });
+    }
+  });
+  return { stories, skipped };
+}
+
+// The saved workspace: the stories and test cases the user keeps, so they survive a cleared browser or a new one.
+function handleSaveWorkspace(dir, body) {
+  const data = {};
+  ["requirements", "testCases", "executions"].forEach((name) => {
+    data[name] = sanitizeTable(name, body[name], false);
+  });
+  const file = path.join(dir, "workspace.json");
+  if (Object.values(data).every((rows) => !rows.length)) {
+    // An empty workspace only replaces the saved one when the user clears everything on purpose.
+    if (body.clear === true) fs.rmSync(file, { force: true });
+    return { saved: false };
+  }
+  const savedAt = new Date().toISOString();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ savedAt, ...data }, null, 2));
+  fs.renameSync(`${file}.tmp`, file);
+  return { saved: true, savedAt, counts: { requirements: data.requirements.length, testCases: data.testCases.length, executions: data.executions.length } };
+}
+
+function handleLoadWorkspace(dir) {
+  const file = path.join(dir, "workspace.json");
+  if (!fs.existsSync(file)) return { data: null };
+  try {
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    const data = {};
+    ["requirements", "testCases", "executions"].forEach((name) => {
+      data[name] = sanitizeTable(name, saved[name], false);
+    });
+    return { data, savedAt: typeof saved.savedAt === "string" ? saved.savedAt : "" };
+  } catch (error) {
+    log(`The saved workspace could not be read: ${error.message}`);
+    return { data: null };
+  }
+}
+
 function serveStatic(res, route) {
   const entry = STATIC_FILES[route];
   const content = fs.readFileSync(path.join(UI_DIR, entry.file));
@@ -721,7 +784,8 @@ function serveReport(res, runId, file) {
   res.end(fs.readFileSync(target));
 }
 
-function createServer() {
+function createServer(options = {}) {
+  const savedDir = options.savedDir || SAVED_DIR;
   const server = http.createServer(async (req, res) => {
     try {
       const port = server.address().port;
@@ -741,6 +805,9 @@ function createServer() {
       }
       if (req.method === "GET" && route === "/api/sample") return sendJson(res, 200, loadSample());
       if (req.method === "POST" && route === "/api/import") return sendJson(res, 200, handleImport(await readJsonBody(req)));
+      if (req.method === "POST" && route === "/api/import-docx") return sendJson(res, 200, handleImportDocx(await readJsonBody(req, MAX_DOCX_BODY_BYTES)));
+      if (req.method === "GET" && route === "/api/workspace") return sendJson(res, 200, handleLoadWorkspace(savedDir));
+      if (req.method === "POST" && route === "/api/workspace") return sendJson(res, 200, handleSaveWorkspace(savedDir, await readJsonBody(req, MAX_DOCX_BODY_BYTES)));
       if (req.method === "POST" && route === "/api/run") return sendJson(res, 200, await handleRun(await readJsonBody(req)));
       if (req.method === "POST" && route === "/api/story") return sendJson(res, 200, await handleStory(await readJsonBody(req)));
       if (req.method === "POST" && route === "/api/impact") return sendJson(res, 200, await handleImpact(await readJsonBody(req)));
