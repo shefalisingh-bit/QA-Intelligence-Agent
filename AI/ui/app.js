@@ -11,7 +11,7 @@
   const SCHEMA = {
     requirements: {
       label: "Requirements",
-      hint: "One row per requirement. Separate acceptance criteria with a semicolon or a new line.",
+      hint: "Nothing is listed until you pick a story or search. Separate acceptance criteria with a semicolon or a new line.",
       idKey: "req_id",
       idPrefix: "REQ-",
       defaults: { priority: "P3" },
@@ -26,7 +26,7 @@
     },
     testCases: {
       label: "Test Cases",
-      hint: "Your existing manual test cases. Linking a requirement is optional; unlinked cases are matched by meaning.",
+      hint: "Nothing is listed until you pick a story or search. A test case sits with the story named in Linked req.",
       idKey: "tc_id",
       idPrefix: "TC-",
       defaults: { priority: "P3", last_status: "Not Run" },
@@ -52,14 +52,15 @@
         { key: "cycle", label: "Cycle / build", type: "text", width: 130 },
         { key: "status", label: "Status", type: "select", options: STATUSES, width: 100 },
         { key: "defect_id", label: "Defect ID", type: "text", width: 100 },
-        { key: "executed_on", label: "Executed on", type: "text", placeholder: "YYYY-MM-DD", width: 120 },
-        { key: "duration_min", label: "Minutes", type: "number", width: 80 },
+        { key: "executed_on", label: "Run date", type: "text", placeholder: "YYYY-MM-DD", width: 130 },
+        { key: "duration_min", label: "Duration (min)", type: "number", width: 110 },
       ],
     },
   };
   const DATA_TABLES = Object.keys(SCHEMA);
-  const TABS = [...DATA_TABLES, "story", "change", "results"];
-  const TAB_LABELS = { story: "User Story", change: "Requirement Change", results: "Results" };
+  const TABS = [...DATA_TABLES, "story", "change", "bot", "results"];
+  const TAB_LABELS = { story: "User Story", change: "Requirement Change", bot: "Risk Bot", results: "Results" };
+  const MAX_BOT_MESSAGES = 30; // the chat keeps only the latest messages in this browser
 
   const state = {
     tab: "requirements",
@@ -67,7 +68,8 @@
     out: null, // drafts from the last run (see "drafted test cases")
     change: { fields: { reqId: "", description: "", acceptanceCriteria: "" }, running: false, error: "", result: null, out: null },
     feedback: emptyFeedback(),
-    view: { results: "overview", change: "changes" }, // which sub-tab is open on the Results and Requirement Change tabs
+    view: { results: "overview", change: "changes", rtm: "all", story: "", caseQuery: "", req: "", reqQuery: "", storyQuery: "", draftType: "all" }, // An empty story or req pick shows nothing until the user filters. storyQuery filters drafted cases on the User Story tab.
+    bot: { messages: [], input: "", fields: { module: "", platform: "", priority: "" }, running: false },
     defectEdits: {}, // defect draft id -> { severity, actualResult } typed by the user
     story: { fields: { story: "", acceptanceCriteria: "", module: "", platform: "", priority: "P3" }, running: false, error: "", out: null, derived: false, criteria: [], requirement: null },
     result: null,
@@ -133,7 +135,7 @@
   let saveTimer = null;
   function writeDraft() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ data: state.data, story: state.story.fields, change: state.change.fields, feedback: state.feedback }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ data: state.data, story: state.story.fields, change: state.change.fields, feedback: state.feedback, bot: { messages: state.bot.messages.slice(-MAX_BOT_MESSAGES), fields: state.bot.fields } }));
     } catch (error) {
       // Storage can be unavailable (private mode); the app still works without a draft.
     }
@@ -157,6 +159,15 @@
       Object.keys(state.change.fields).forEach((k) => {
         if (saved.change && typeof saved.change[k] === "string") state.change.fields[k] = saved.change[k];
       });
+      const b = saved.bot;
+      if (b && typeof b === "object") {
+        state.bot.messages = (Array.isArray(b.messages) ? b.messages : [])
+          .filter((m) => m && (m.role === "user" || m.role === "bot") && typeof m.text === "string")
+          .slice(-MAX_BOT_MESSAGES);
+        Object.keys(state.bot.fields).forEach((k) => {
+          if (b.fields && typeof b.fields[k] === "string") state.bot.fields[k] = b.fields[k];
+        });
+      }
       const f = saved.feedback;
       if (f && typeof f === "object") {
         ["shown", "accepted", "edited", "rejected"].forEach((k) => (state.feedback[k] = Number.isFinite(f[k]) ? f[k] : 0));
@@ -253,7 +264,7 @@
   function render() {
     renderBanner();
     renderTabs();
-    ["data", "story", "change", "results"].forEach((p) => ($(`panel-${p}`).hidden = true));
+    ["data", "story", "change", "bot", "results"].forEach((p) => ($(`panel-${p}`).hidden = true));
     if (DATA_TABLES.includes(state.tab)) {
       $("panel-data").hidden = false;
       renderDataPanel(state.tab);
@@ -263,6 +274,9 @@
     } else if (state.tab === "change") {
       $("panel-change").hidden = false;
       renderChange();
+    } else if (state.tab === "bot") {
+      $("panel-bot").hidden = false;
+      renderBot();
     } else {
       $("panel-results").hidden = false;
       renderResults();
@@ -298,11 +312,352 @@
       el = h("textarea", { ...common, rows: "2" });
     } else if (col.type === "select") {
       el = h("select", common, col.options.map((o) => h("option", { value: o }, o)));
+      el.dataset.value = value; // colours the status pill (see styles.css)
     } else {
       el = h("input", { ...common, type: col.type === "number" ? "number" : "text", min: col.type === "number" ? "0" : false, placeholder: col.placeholder || false, list: col.list ? `dl-${col.list}` : false });
     }
     el.value = value;
     return el;
+  }
+
+  const clipText = (value, max) => {
+    const text = String(value || "").replace(/\s+/g, " ").trim();
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  };
+  const linkIds = (value) => String(value || "").split(/[,;|]/).map((s) => s.trim()).filter(Boolean);
+
+  // Every word in the box must appear somewhere in the row. Matching is not case-sensitive.
+  function matchesQuery(query, parts) {
+    const words = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return true;
+    const hay = parts.map((p) => String(p || "").toLowerCase()).join("\n");
+    return words.every((word) => hay.includes(word));
+  }
+
+  // Rebuild the open tab without jumping back to the top, and keep the caret in a search box.
+  function rerender(focusId, caret) {
+    const y = window.scrollY;
+    render();
+    window.scrollTo(0, y);
+    if (!focusId) return;
+    const el = document.getElementById(focusId);
+    if (!el) return;
+    el.focus();
+    if (typeof caret === "number" && el.setSelectionRange) {
+      const pos = Math.min(caret, el.value.length);
+      try { el.setSelectionRange(pos, pos); } catch (error) { /* some inputs have no caret */ }
+    }
+  }
+
+  function filterBar({ selectId, selectLabel, options, picked, searchId, searchLabel, query, shown, total, onPick, onQuery, onClear, idle = "all" }) {
+    const picker = h("select", { id: selectId, "aria-label": selectLabel }, options.map((o) => h("option", { value: o.value }, o.label)));
+    picker.value = picked;
+    picker.addEventListener("change", () => onPick(picker.value));
+    const search = h("input", { type: "search", id: searchId, placeholder: searchLabel, "aria-label": searchLabel });
+    search.value = query || "";
+    search.addEventListener("input", () => onQuery(search.value, search.selectionStart));
+    const active = picked !== idle || String(query || "").trim();
+    return h(
+      "div",
+      { class: "story-filter" },
+      h("label", { for: selectId }, selectLabel),
+      picker,
+      search,
+      shown === null ? "" : h("span", { class: "row-count" }, `Showing ${shown} of ${total}`),
+      active ? h("button", { class: "btn link", onclick: onClear }, "Clear filter") : ""
+    );
+  }
+
+  const SCENARIO_LABELS = { positive: "Positive", negative: "Negative", dimension: "Dimension", blindspot: "Blind spot" };
+  const scenarioLabel = (type) => SCENARIO_LABELS[type] || type;
+
+  // Test cases are shown under the requirement they name, in the same order as the Requirements tab.
+  function testCaseGroups(rows) {
+    const stories = [];
+    const byId = new Map();
+    filledRows("requirements").forEach((req) => {
+      const id = req.req_id.trim();
+      if (!id || byId.has(id)) return;
+      const group = { id, req, items: [] };
+      byId.set(id, group);
+      stories.push(group);
+    });
+    const unknown = new Map();
+    const unlinked = [];
+    rows.forEach((row, index) => {
+      const id = linkIds(row.linked_req)[0];
+      const item = { row, index };
+      if (!id) unlinked.push(item);
+      else if (byId.has(id)) byId.get(id).items.push(item);
+      else {
+        if (!unknown.has(id)) unknown.set(id, { id, req: null, items: [] });
+        unknown.get(id).items.push(item);
+      }
+    });
+    return { stories, unknown: [...unknown.values()], unlinked };
+  }
+
+  const storyAnchor = (id) => `story-group-${String(id).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+
+  function caseGrid(spec, items) {
+    return h(
+      "table",
+      { class: "grid", "aria-label": spec.label },
+      h("thead", {}, h("tr", {}, ...spec.columns.map((c) => h("th", { style: `min-width:${c.width || 100}px` }, c.label, c.required ? h("span", { class: "req", title: "Required" }, " *") : "")), h("th", {}, ""))),
+      h(
+        "tbody",
+        {},
+        items.map(({ row, index }) =>
+          h(
+            "tr",
+            {},
+            ...spec.columns.map((c) => h("td", {}, cellControl("testCases", c, index, row[c.key]))),
+            h("td", { class: "row-actions" }, h("button", { class: "btn icon-btn", title: "Delete row", "aria-label": `Delete row ${index + 1}`, onclick: () => deleteRow("testCases", index) }, "\u00d7"))
+          )
+        )
+      )
+    );
+  }
+
+  function storySection(spec, group) {
+    const n = group.items.length;
+    const counts = {};
+    group.items.forEach(({ row }) => {
+      const status = row.last_status || "Not Run";
+      counts[status] = (counts[status] || 0) + 1;
+    });
+    return h(
+      "section",
+      { class: `story-group ${group.tone || ""}`, id: storyAnchor(group.anchor) },
+      h(
+        "div",
+        { class: "story-head" },
+        h("div", { class: "story-id" }, group.label),
+        h("div", { class: "story-copy" }, group.meta ? h("div", { class: "story-meta" }, group.meta) : "", h("div", { class: "story-desc" }, group.note)),
+        h(
+          "div",
+          { class: "story-stats" },
+          h("span", { class: "row-count" }, `${n} ${n === 1 ? "test case" : "test cases"}`),
+          ...Object.entries(counts).map(([status, count]) => h("span", { class: `pill status-${status.replace(/\s+/g, "")}` }, `${count} ${status}`))
+        )
+      ),
+      n ? h("div", { class: "table-wrap" }, caseGrid(spec, group.items)) : h("div", { class: "story-empty" }, group.empty)
+    );
+  }
+
+  function caseHaystack(row, req) {
+    return [row.tc_id, row.title, row.pre_condition, row.steps, row.expected_result, row.module, row.priority, row.linked_req, row.last_status, req && req.req_id, req && req.module, req && req.description, req && req.priority, req && req.platform, req && req.acceptance_criteria];
+  }
+
+  // Dropdown plus keyword search shared by the Test Cases tab and the User Story tab.
+  function caseBrowser(spec, rows, opts) {
+    const { stories, unknown, unlinked } = testCaseGroups(rows);
+    const query = state.view[opts.queryKey];
+    const searching = String(query || "").trim().length > 0;
+    const narrow = (items, req) => items.filter((item) => matchesQuery(query, caseHaystack(item.row, req)));
+    const sectionFor = (g) => {
+      const items = narrow(g.items, g.req);
+      const meta = g.req ? [g.req.module, g.req.priority].map((v) => String(v || "").trim()).filter(Boolean).join(" · ") : "";
+      return storySection(spec, {
+        anchor: `${opts.selectId}-${g.id}`,
+        label: g.id,
+        meta,
+        note: g.req ? clipText(g.req.description, 160) || "No description." : "This id is not in the Requirements tab.",
+        empty: "No test case is linked to this story. Set Linked req on a test case to place it here.",
+        tone: g.req ? (items.length ? "" : "empty") : "unknown",
+        items,
+      });
+    };
+    const options = [
+      { value: "", label: "Select a story" },
+      { value: "all", label: `All stories (${rows.length} test cases)` },
+      ...stories.map((g) => ({ value: g.id, label: `${g.id} - ${String(g.req.module || "").trim() || "No module"} (${g.items.length})` })),
+      ...unknown.map((g) => ({ value: g.id, label: `${g.id} - not in Requirements (${g.items.length})` })),
+      ...(unlinked.length ? [{ value: "unlinked", label: `Not linked to a story (${unlinked.length})` }] : []),
+    ];
+    if (!options.some((o) => o.value === state.view[opts.pickedKey])) state.view[opts.pickedKey] = "";
+    const picked = state.view[opts.pickedKey];
+    const waiting = !picked && !searching;
+    // A blank pick shows nothing. A search with no story chosen looks through every story.
+    const pickedOk = (id) => !waiting && (!picked || picked === "all" || picked === id);
+    const keepGroup = (g) => {
+      const matched = narrow(g.items, g.req).length;
+      if (searching) return matched > 0;
+      // On the User Story tab, stories with no cases stay hidden until one story is chosen.
+      if (opts.hideEmpty && picked === "all") return g.items.length > 0;
+      return true;
+    };
+    const groups = [
+      ...stories.filter((g) => pickedOk(g.id)).map((g) => ({ section: sectionFor(g), count: narrow(g.items, g.req).length, keep: keepGroup(g) })),
+      ...unknown.filter((g) => pickedOk(g.id)).map((g) => ({ section: sectionFor(g), count: narrow(g.items, g.req).length, keep: keepGroup(g) })),
+    ];
+    const unlinkedShown = unlinked.length && pickedOk("unlinked") ? narrow(unlinked, null) : [];
+    if (unlinkedShown.length || (unlinked.length && pickedOk("unlinked") && !searching)) {
+      groups.push({
+        count: unlinkedShown.length,
+        keep: true,
+        section: storySection(spec, {
+          anchor: `${opts.selectId}-unlinked`,
+          label: "Not linked to a story",
+          meta: "",
+          note: "These test cases do not name a requirement. Set Linked req to place one under a story.",
+          empty: "",
+          tone: "unlinked",
+          items: unlinkedShown,
+        }),
+      });
+    }
+    const shown = waiting ? null : groups.reduce((n, g) => n + g.count, 0);
+    const bar = filterBar({
+      selectId: opts.selectId,
+      selectLabel: opts.selectLabel,
+      options,
+      picked,
+      searchId: opts.searchId,
+      searchLabel: opts.searchLabel,
+      query,
+      shown,
+      total: rows.length,
+      idle: "",
+      onPick: (value) => {
+        state.view[opts.pickedKey] = value;
+        rerender();
+        if (opts.revealBoard) {
+          const el = document.getElementById(opts.boardId);
+          if (el) el.scrollIntoView({ block: "start" });
+        }
+      },
+      onQuery: (value, caret) => {
+        state.view[opts.queryKey] = value;
+        rerender(opts.searchId, caret);
+      },
+      onClear: () => {
+        state.view[opts.pickedKey] = "";
+        state.view[opts.queryKey] = "";
+        rerender();
+      },
+    });
+    const visibleGroups = waiting ? [] : groups.filter((g) => g.keep);
+    const prompt = searching
+      ? `No test cases match “${clipText(query, 80)}”.`
+      : waiting
+        ? "Please select a story to continue."
+        : picked === "all"
+          ? "No test cases are linked to a story yet."
+          : "No test cases for this story.";
+    const board = h(
+      "div",
+      { id: opts.boardId },
+      visibleGroups.length ? visibleGroups.map((g) => g.section) : h("div", { class: "filter-empty" }, prompt)
+    );
+    board.addEventListener("input", onCellEdit);
+    board.addEventListener("change", (event) => {
+      onCellEdit(event);
+      const key = event.target && event.target.dataset && event.target.dataset.key;
+      // Rebuild the groups once a case is moved, and refresh the pass/fail count on its story.
+      if (key === "linked_req" || key === "last_status") {
+        const dest = key === "linked_req" ? linkIds(event.target.value)[0] || "unlinked" : "";
+        // When one story is open, follow the case to the story it was moved to so it does not seem to vanish.
+        const oneStory = state.view[opts.pickedKey] && state.view[opts.pickedKey] !== "all";
+        if (dest && oneStory) state.view[opts.pickedKey] = dest;
+        const y = window.scrollY;
+        render();
+        if (dest && state.view[opts.pickedKey] === "all") {
+          const el = document.getElementById(storyAnchor(`${opts.selectId}-${dest}`));
+          if (el) el.scrollIntoView({ block: "start" });
+          else window.scrollTo(0, y);
+        } else window.scrollTo(0, y);
+      }
+    });
+    return { filterBar: bar, board };
+  }
+
+  function renderTestCases(spec, rows) {
+    return caseBrowser(spec, rows, {
+      pickedKey: "story",
+      queryKey: "caseQuery",
+      selectId: "story-filter",
+      searchId: "case-search",
+      selectLabel: "Show test cases for",
+      searchLabel: "Search story, title or steps",
+      boardId: "case-board",
+    });
+  }
+
+  function renderRequirements(spec, rows) {
+    const seen = new Set();
+    const options = [
+      { value: "", label: "Select a story" },
+      { value: "all", label: `All stories (${rows.filter((r) => String(r.req_id || "").trim()).length})` },
+    ];
+    rows.forEach((row) => {
+      const id = String(row.req_id || "").trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const module = String(row.module || "").trim();
+      options.push({ value: id, label: module ? `${id} - ${module}` : id });
+    });
+    if (!options.some((o) => o.value === state.view.req)) state.view.req = "";
+    const picked = state.view.req;
+    const query = state.view.reqQuery;
+    const searching = String(query || "").trim().length > 0;
+    const waiting = !picked && !searching;
+    const visible = waiting
+      ? []
+      : rows
+          .map((row, index) => ({ row, index }))
+          .filter(({ row }) => {
+            const id = String(row.req_id || "").trim();
+            if (picked && picked !== "all" && id !== picked) return false;
+            return matchesQuery(query, [row.req_id, row.module, row.description, row.priority, row.platform, row.acceptance_criteria]);
+          });
+    const grid = h(
+      "table",
+      { class: "grid", "aria-label": spec.label },
+      h("thead", {}, h("tr", {}, ...spec.columns.map((c) => h("th", { style: `min-width:${c.width || 100}px` }, c.label, c.required ? h("span", { class: "req", title: "Required" }, " *") : "")), h("th", {}, ""))),
+      h(
+        "tbody",
+        {},
+        visible.map(({ row, index }) =>
+          h(
+            "tr",
+            {},
+            ...spec.columns.map((c) => h("td", {}, cellControl("requirements", c, index, row[c.key]))),
+            h("td", { class: "row-actions" }, h("button", { class: "btn icon-btn", title: "Delete row", "aria-label": `Delete row ${index + 1}`, onclick: () => deleteRow("requirements", index) }, "\u00d7"))
+          )
+        )
+      )
+    );
+    grid.addEventListener("input", onCellEdit);
+    grid.addEventListener("change", onCellEdit);
+    const bar = filterBar({
+      selectId: "req-filter",
+      selectLabel: "Show user story",
+      options,
+      picked,
+      searchId: "req-search",
+      searchLabel: "Search id, module or description",
+      query,
+      shown: waiting || (!searching && !visible.length) ? null : visible.length,
+      total: rows.length,
+      idle: "",
+      onPick: (value) => {
+        state.view.req = value;
+        rerender();
+      },
+      onQuery: (value, caret) => {
+        state.view.reqQuery = value;
+        rerender("req-search", caret);
+      },
+      onClear: () => {
+        state.view.req = "";
+        state.view.reqQuery = "";
+        rerender();
+      },
+    });
+    const prompt = searching ? `No user stories match “${clipText(query, 80)}”.` : "Please select a story to continue.";
+    const board = visible.length ? h("div", { class: "table-wrap" }, grid) : h("div", { class: "filter-empty" }, prompt);
+    return { filterBar: bar, board };
   }
 
   function renderDataPanel(table) {
@@ -317,7 +672,7 @@
     const grid = h(
       "table",
       { class: "grid", "aria-label": spec.label },
-      h("thead", {}, h("tr", {}, ...spec.columns.map((c) => h("th", { style: `min-width:${c.width || 100}px` }, c.label, c.required ? " *" : "")), h("th", {}, ""))),
+      h("thead", {}, h("tr", {}, ...spec.columns.map((c) => h("th", { style: `min-width:${c.width || 100}px` }, c.label, c.required ? h("span", { class: "req", title: "Required" }, " *") : "")), h("th", {}, ""))),
       h(
         "tbody",
         {},
@@ -326,13 +681,16 @@
             "tr",
             {},
             ...spec.columns.map((c) => h("td", {}, cellControl(table, c, i, row[c.key]))),
-            h("td", { class: "row-actions" }, h("button", { class: "btn", title: "Delete row", "aria-label": `Delete row ${i + 1}`, onclick: () => deleteRow(table, i) }, "\u00d7"))
+            h("td", { class: "row-actions" }, h("button", { class: "btn icon-btn", title: "Delete row", "aria-label": `Delete row ${i + 1}`, onclick: () => deleteRow(table, i) }, "\u00d7"))
           )
         )
       )
     );
     grid.addEventListener("input", onCellEdit);
     grid.addEventListener("change", onCellEdit);
+    const cases = table === "testCases" && rows.length ? renderTestCases(spec, rows) : null;
+    const stories = table === "requirements" && rows.length ? renderRequirements(spec, rows) : null;
+    const custom = cases || stories;
 
     panel.replaceChildren(
       h("h2", {}, spec.label),
@@ -347,8 +705,11 @@
         h("button", { class: "btn danger", onclick: () => clearTable(table) }, "Clear table"),
         fileInput
       ),
+      // The picker sits above the warnings so it stays in view however many warnings there are.
+      custom ? custom.filterBar : "",
       h("div", { id: "issues-box" }),
-      rows.length ? h("div", { class: "table-wrap" }, grid) : h("div", { class: "empty-state" }, `No ${spec.label.toLowerCase()} yet. Add a row, import a CSV, or load the sample data.`)
+      rows.length && !custom ? h("div", { class: "grid-meta" }, h("span", { class: "row-count" }, `${rows.length} ${rows.length === 1 ? "row" : "rows"}`), h("span", { class: "muted" }, "Changes save automatically in this browser.")) : "",
+      rows.length ? (custom ? custom.board : h("div", { class: "table-wrap" }, grid)) : h("div", { class: "empty-state" }, `No ${spec.label.toLowerCase()} yet. Add a row, import a CSV, or load the sample data.`)
     );
     updateValidationUI();
   }
@@ -357,6 +718,7 @@
     const t = event.target;
     if (!t.dataset || !t.dataset.table) return;
     state.data[t.dataset.table][Number(t.dataset.row)][t.dataset.key] = t.value;
+    if (t.tagName === "SELECT") t.dataset.value = t.value;
     saveDraft();
     refreshDatalists();
     updateValidationUI();
@@ -390,14 +752,29 @@
   }
 
   function addRow(table) {
-    state.data[table].push(newRow(table));
+    const row = newRow(table);
+    // A brand new row would be hidden by a keyword, so clear the search and show the full list.
+    if (table === "requirements") {
+      state.view.reqQuery = "";
+      // Show only the new story so the full list does not open.
+      state.view.req = row.req_id;
+    }
+    if (table === "testCases") {
+      state.view.caseQuery = "";
+      // With one story open, a new test case belongs to that story. Otherwise show only the new row.
+      if (state.view.story && !["all", "unlinked"].includes(state.view.story)) row.linked_req = state.view.story;
+      else if (!state.view.story) state.view.story = "unlinked";
+    }
+    state.data[table].push(row);
     saveDraft();
     render();
-    const wrap = document.querySelector("#panel-data .table-wrap");
-    if (wrap) wrap.scrollTop = wrap.scrollHeight;
     const rows = document.querySelectorAll("#panel-data tbody tr");
-    const first = rows.length ? rows[rows.length - 1].querySelector("input, textarea") : null;
-    if (first) first.focus();
+    const last = rows[rows.length - 1];
+    if (last) {
+      last.scrollIntoView({ block: "center" });
+      const first = last.querySelector("input, textarea");
+      if (first) first.focus();
+    }
   }
   function deleteRow(table, index) {
     state.data[table].splice(index, 1);
@@ -421,6 +798,7 @@
     state.change.out = null;
     state.change.fields = { reqId: "", description: "", acceptanceCriteria: "" };
     state.feedback = emptyFeedback();
+    state.bot.messages = [];
     saveDraft();
     render();
   }
@@ -623,8 +1001,9 @@
   }
 
   // Add drafted test cases (type "New") to the Test Cases tab. They start as "Not Run" so they show up as work to do.
-  function addDrafts(src) {
-    const drafts = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.added.has(s.id) && !src.rejected.has(s.id));
+  function addDrafts(src, onlyIds) {
+    const allow = onlyIds ? new Set(onlyIds) : null;
+    const drafts = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.added.has(s.id) && !src.rejected.has(s.id) && (!allow || allow.has(s.id)));
     const ids = nextTcIds(drafts.length);
     drafts.forEach((s, i) => {
       const v = view(src, s);
@@ -698,8 +1077,9 @@
     }
   }
 
-  function exportDrafts(src, fileName) {
-    const chosen = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.rejected.has(s.id));
+  function exportDrafts(src, fileName, onlyIds) {
+    const allow = onlyIds ? new Set(onlyIds) : null;
+    const chosen = src.suggestions.filter((s) => s.type === "New" && src.picked.has(s.id) && !src.rejected.has(s.id) && (!allow || allow.has(s.id)));
     if (!chosen.length) return alert("Tick at least one test case to download.");
     const rows = chosen.map((s, i) => {
       const v = view(src, s);
@@ -723,23 +1103,34 @@
     if (!src.root) return;
     src.root.querySelectorAll("[data-pick-count]").forEach((el) => {
       const type = el.dataset.pickCount;
-      const n = src.suggestions.filter((s) => s.type === type && src.picked.has(s.id) && !src.added.has(s.id)).length;
+      const allow = el.dataset.pickIds ? new Set(el.dataset.pickIds.split(",").filter(Boolean)) : null;
+      const n = src.suggestions.filter((s) => s.type === type && src.picked.has(s.id) && !src.added.has(s.id) && (!allow || allow.has(s.id))).length;
       el.textContent = String(n);
       el.closest("button").disabled = n === 0;
     });
   }
 
-  function draftsSection(src, drafts, { id, heading, hint, fileName }) {
+  function draftHaystack(src, s) {
+    const v = view(src, s);
+    return [v.title, v.preCondition, v.steps, v.expectedResult, s.module, s.platform, s.scenarioType, scenarioLabel(s.scenarioType), s.priority, s.reqId, s.area, s.rationale];
+  }
+
+  function draftsSection(src, drafts, { id, heading, hint, fileName, query, type }) {
     if (!drafts.length) return "";
-    const visible = drafts.filter((s) => !src.rejected.has(s.id));
+    const notRejected = drafts.filter((s) => !src.rejected.has(s.id));
+    const visible = notRejected.filter((s) => {
+      if (type && type !== "all" && s.scenarioType !== type) return false;
+      return matchesQuery(query, draftHaystack(src, s));
+    });
+    const hiddenSearch = notRejected.length - visible.length;
     const selectable = visible.filter((s) => !src.added.has(s.id));
     const toolbar = h(
       "div",
       { class: "toolbar" },
       h("button", { class: "btn primary", onclick: () => {
-        const n = addDrafts(src);
+        const n = addDrafts(src, hiddenSearch ? selectable.map((s) => s.id) : null);
         redraw(src, `${n} test case(s) added to the Test Cases tab. Run the agent again to refresh coverage.`);
-      } }, "Add selected to Test Cases (", h("span", { "data-pick-count": "New" }, "0"), ")"),
+      } }, "Add selected to Test Cases (", h("span", { "data-pick-count": "New", "data-pick-ids": hiddenSearch ? selectable.map((s) => s.id).join(",") : false }, "0"), ")"),
       h("button", { class: "btn", onclick: () => {
         selectable.forEach((s) => src.picked.add(s.id));
         redraw(src, src.notice);
@@ -749,7 +1140,7 @@
         redraw(src, src.notice);
       } }, "Clear selection"),
       h("span", { class: "spacer" }),
-      h("button", { class: "btn", onclick: () => exportDrafts(src, fileName) }, "Download selected as Excel")
+      h("button", { class: "btn", onclick: () => exportDrafts(src, fileName, hiddenSearch ? selectable.map((s) => s.id) : null) }, "Download selected as Excel")
     );
     const rows = visible.map((s) => {
       const done = src.added.has(s.id);
@@ -768,7 +1159,7 @@
         "tr",
         { class: done ? "done" : "" },
         h("td", {}, tickBox(src, s.id, done)),
-        h("td", {}, h("div", {}, s.reqId), s.area ? h("div", { class: "muted" }, s.area) : "", s.platform ? h("div", { class: "muted" }, `Platform: ${s.platform}`) : ""),
+        h("td", {}, h("div", {}, s.reqId), s.area ? h("div", { class: "muted" }, s.area) : "", s.scenarioType ? h("div", { class: "muted" }, scenarioLabel(s.scenarioType)) : "", s.platform ? h("div", { class: "muted" }, `Platform: ${s.platform}`) : ""),
         editing
           ? h("td", {}, box("title", "input"), h("div", { class: "muted" }, "Pre condition"), box("preCondition", "textarea"))
           : h(
@@ -802,7 +1193,7 @@
         )
       );
     });
-    const hidden = drafts.length - visible.length;
+    const hidden = drafts.length - notRejected.length;
     return h(
       "div",
       { id: `section-${id}`, class: "section sec-new" },
@@ -816,7 +1207,8 @@
             undoRejections(src);
             redraw(src, src.notice);
           } }, "Undo"))
-        : ""
+        : "",
+      hiddenSearch ? h("p", { class: "muted" }, `${hiddenSearch} draft(s) hidden by the filter.`) : ""
     );
   }
 
@@ -913,6 +1305,102 @@
       h("p", { class: "hint" }, "One draft per failed test case. Add what you observed, adjust the severity, then download."),
       h("div", { class: "toolbar" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: () => downloadExcel("defect_drafts.xlsx", DEFECT_COLUMNS, exportRows(), "Defects") }, "Download defect drafts as Excel")),
       h("div", { class: "table-wrap" }, h("table", { class: "result" }, h("thead", {}, h("tr", {}, ...["Test case", "Defect summary", "Severity", "Steps to reproduce", "Expected result", "Actual result"].map((t) => h("th", {}, t)))), h("tbody", {}, rows)))
+    );
+  }
+
+  // ---------- requirements traceability matrix (RTM) ----------
+  // One row per acceptance criterion: which test cases check it, how they last ran, and any defects.
+  const RTM_COLUMNS = ["S.No", "Requirement ID", "Section", "Module", "Priority", "Acceptance criterion", "Coverage", "Test case IDs", "Latest status", "Defect IDs", "Risk"];
+  const RTM_FILTERS = [["all", "All"], ["Covered", "Covered"], ["Partial", "Partly covered"], ["Uncovered", "Not covered"], ["failing", "With a failing test"]];
+
+  // The status of a criterion is the worst latest status among its test cases.
+  function rtmStatus(row) {
+    const statuses = row.tests.map((t) => t.status);
+    if (!statuses.length) return "No test";
+    return ["Fail", "Blocked", "Not Run"].find((s) => statuses.includes(s)) || "Pass";
+  }
+  const statusPill = (status) => h("span", { class: `pill status-${String(status).replace(/\s+/g, "")}` }, status);
+  const coveragePill = (coverage) => h("span", { class: `pill cov-${coverage}` }, coverage === "Partial" ? "Partly covered" : coverage === "Uncovered" ? "Not covered" : coverage);
+
+  function traceabilitySection(t) {
+    if (!t || !t.rows.length) return "";
+    const s = t.summary;
+    const filter = state.view.rtm;
+    const rows = t.rows.filter((r) => (filter === "all" ? true : filter === "failing" ? rtmStatus(r) === "Fail" : r.coverage === filter));
+    const exportRows = () => t.rows.map((r, i) => [i + 1, r.requirementId, r.area, r.module, r.priority, r.criterion, r.coverage, r.tests.map((x) => x.tcId).join(", "), rtmStatus(r), r.defects.join(", "), r.riskBand ? `${r.riskScore} ${r.riskBand}` : ""]);
+
+    const picker = h("select", { id: "rtm-filter", "aria-label": "Show criteria" }, RTM_FILTERS.map(([value, label]) => h("option", { value }, label)));
+    picker.value = filter;
+    picker.addEventListener("change", () => {
+      state.view.rtm = picker.value;
+      render();
+    });
+
+    const rollup = t.requirements.map((q) =>
+      h(
+        "tr",
+        {},
+        h("td", {}, h("div", { class: "strong" }, q.requirementId), h("div", { class: "muted" }, q.module)),
+        h("td", {}, q.priority),
+        h("td", {}, `${q.covered} / ${q.criteria}`, q.partial ? h("div", { class: "muted" }, `${q.partial} partly`) : ""),
+        h("td", {}, h("div", { class: "meter" }, h("span", { style: `width:${q.coveragePct}%` })), h("div", { class: "muted" }, `${q.coveragePct}%`)),
+        h("td", {}, q.tests),
+        h("td", {}, q.failing ? h("span", { class: "pill status-Fail" }, `${q.failing} failing`) : "-"),
+        h("td", {}, q.defects.length ? q.defects.join(", ") : "-"),
+        h("td", { class: `band-${q.riskBand}` }, q.riskBand ? `${q.riskScore} ${q.riskBand}` : "-")
+      )
+    );
+    const detail = rows.map((r) =>
+      h(
+        "tr",
+        {},
+        h("td", {}, h("div", { class: "strong" }, r.requirementId), h("div", { class: "muted" }, r.area)),
+        h("td", { class: "pre" }, r.criterion),
+        h("td", {}, coveragePill(r.coverage)),
+        h(
+          "td",
+          {},
+          r.tests.length ? r.tests.map((x) => h("div", { class: "tc-line", title: x.title }, h("span", { class: "strong" }, x.tcId), " ", statusPill(x.status))) : h("span", { class: "muted" }, "None"),
+          r.possible.length ? h("div", { class: "muted" }, `Possible only: ${r.possible.map((x) => x.tcId).join(", ")}`) : ""
+        ),
+        h("td", {}, r.defects.length ? r.defects.join(", ") : "-")
+      )
+    );
+    const table = (head, body) => h("div", { class: "table-wrap" }, h("table", { class: "result" }, h("thead", {}, h("tr", {}, head.map((c) => h("th", {}, c)))), h("tbody", {}, body)));
+
+    return h(
+      "div",
+      { id: "section-traceability", class: "section sec-trace" },
+      h("h3", {}, "Requirements traceability matrix"),
+      h("p", { class: "hint" }, "Every acceptance criterion, the test cases that check it and how they last ran. Built from your Requirements, Test Cases and Execution Results."),
+      h(
+        "div",
+        { class: "cards compact" },
+        card(`${s.coveragePct}%`, `Criteria fully covered (${s.covered} of ${s.criteria})`, "brand"),
+        card(String(s.uncovered + s.partial), "Criteria with a gap", s.uncovered + s.partial ? "warn" : "good"),
+        card(String(s.failingTests), "Failing test cases", s.failingTests ? "bad" : "good"),
+        card(String(s.orphanTests), "Tests not linked to a criterion", s.orphanTests ? "violet" : "good")
+      ),
+      h("h4", {}, "By requirement"),
+      table(["Requirement", "Priority", "Criteria covered", "Coverage", "Tests", "Failing", "Defects", "Risk"], rollup),
+      h(
+        "div",
+        { class: "toolbar" },
+        h("h4", { class: "inline" }, `By acceptance criterion (${rows.length})`),
+        h("span", { class: "spacer" }),
+        h("label", { class: "muted", for: "rtm-filter" }, "Show "),
+        picker,
+        h("button", { class: "btn", onclick: () => downloadExcel("requirements_traceability_matrix.xlsx", RTM_COLUMNS, exportRows(), "RTM") }, "Download RTM as Excel")
+      ),
+      rows.length ? table(["Requirement", "Acceptance criterion", "Coverage", "Test cases and latest status", "Defects"], detail) : h("p", { class: "hint" }, "No criteria match this filter."),
+      t.orphans.length
+        ? h(
+            "details",
+            { class: "more-files orphans" },
+            h("summary", {}, `Test cases not linked to any criterion (${t.orphans.length})`),
+            table(["Test case", "Title", "Latest status", "Possibly checks"], t.orphans.map((o) => h("tr", {}, h("td", {}, h("div", { class: "strong" }, o.tcId), h("div", { class: "muted" }, o.module)), h("td", { class: "pre" }, o.title), h("td", {}, statusPill(o.status)), h("td", {}, o.possible.length ? o.possible.join(", ") : "-"))))
+          )
+        : ""
     );
   }
 
@@ -1050,6 +1538,7 @@
             fileName: "new_test_cases.xlsx",
           }),
         },
+        { id: "traceability", label: "Traceability", count: r.traceability ? r.traceability.rows.length : undefined, content: traceabilitySection(r.traceability) },
         { id: "fixWeak", label: "Weak results", count: weak.length, content: weakSection(state.out, weak) },
         { id: "quality", label: "Quality findings", count: (r.quality || []).length, content: qualitySection(r.quality || []) },
         { id: "defects", label: "Defect drafts", count: (r.defects || []).length, content: defectsSection(r.defects || []) },
@@ -1069,7 +1558,7 @@
     return `US-${String(max + 1).padStart(3, "0")}`;
   }
 
-  async function generateFromStory() {
+  async function generateFromStory(reqId = nextStoryReqId()) {
     const s = state.story;
     if (s.running) return;
     if (!s.fields.story.trim()) {
@@ -1081,7 +1570,6 @@
     s.out = null;
     render();
     try {
-      const reqId = nextStoryReqId();
       const result = await api("/api/story", { ...s.fields, reqId, testCases: filledRows("testCases"), rejectedTitles: state.feedback.rejectedTitles });
       state.feedback.shown += result.suggestions.length;
       s.derived = result.derived;
@@ -1137,23 +1625,40 @@
 
     const children = [
       h("h2", {}, "User story to test cases"),
-      h("p", { class: "hint" }, "Paste a user story. The agent drafts positive, negative, per-platform and OTT-specific test cases."),
+      h("p", { class: "hint" }, "Paste a new user story. The agent drafts positive, negative, per-platform and OTT-specific test cases. Tick the ones you want and add them to the Test Cases tab."),
       field("story", "User story", storyBox),
       field("acceptanceCriteria", "Acceptance criteria (optional)", criteriaBox, "Leave empty and the agent derives them from the story."),
       h("div", { class: "form-grid" }, field("module", "Module", moduleBox), field("platform", "Platforms", platformBox, "Each named platform gets its own test case."), field("priority", "Priority", priorityBox)),
-      h("div", { class: "toolbar" }, h("button", { class: "btn primary", id: "story-generate", onclick: generateFromStory, disabled: s.running }, s.running ? "Generating..." : "Generate test cases")),
+      h("div", { class: "toolbar" }, h("button", { class: "btn primary", id: "story-generate", onclick: () => generateFromStory(), disabled: s.running }, s.running ? "Generating..." : "Generate test cases")),
     ];
     if (s.error) children.push(h("div", { class: "error-box", role: "alert" }, s.error));
     if (s.running) children.push(h("p", {}, h("span", { class: "spinner" }), "Drafting test cases..."));
     if (s.out) {
       const drafts = s.out.suggestions;
+      const types = [...new Set(drafts.map((d) => d.scenarioType).filter(Boolean))];
+      if (state.view.draftType !== "all" && !types.includes(state.view.draftType)) state.view.draftType = "all";
+      const typePick = h("select", { id: "draft-type", "aria-label": "Show drafted test cases of this type" }, [{ value: "all", label: "All types" }, ...types.map((t) => ({ value: t, label: scenarioLabel(t) }))].map((o) => h("option", { value: o.value }, o.label)));
+      typePick.value = state.view.draftType;
+      typePick.addEventListener("change", () => {
+        state.view.draftType = typePick.value;
+        rerender();
+      });
+      const search = h("input", { type: "search", id: "story-search", placeholder: "Search drafted test cases", "aria-label": "Search drafted test cases" });
+      search.value = state.view.storyQuery || "";
+      search.addEventListener("input", () => {
+        state.view.storyQuery = search.value;
+        rerender("story-search", search.selectionStart);
+      });
       children.push(
         s.out.notice ? h("div", { class: "notice", role: "status" }, s.out.notice) : "",
+        h("div", { class: "story-filter" }, h("label", { for: "draft-type" }, "Show drafted cases"), typePick, search),
         draftsSection(s.out, drafts, {
           id: "story",
-          heading: `Test cases drafted from the story (${drafts.length})`,
-          hint: "Tick the ones you want. Adding them also adds the story to your Requirements tab.",
+          heading: `Test cases drafted from this story (${drafts.length})`,
+          hint: "Tick the ones you want. Adding them also adds this story to the Requirements tab.",
           fileName: "story_test_cases.xlsx",
+          query: state.view.storyQuery,
+          type: state.view.draftType,
         })
       );
       if (!drafts.length) children.push(h("p", { class: "hint" }, "No test cases could be drafted. Add acceptance criteria and try again."));
@@ -1350,6 +1855,249 @@
       c.out.root = panel;
       updatePickedCounts(c.out);
     }
+  }
+
+  // ---------- risk bot ----------
+  // The bot's memory is simply the Requirements, Test Cases and Execution Results tabs: every question sends them along,
+  // so the answers always reflect what is tracked right now. Nothing is stored on the server.
+  const BOT_PROMPTS = ["Which stories are riskiest?", "What is failing?", "Which criteria have no tests?", "What can you do?"];
+  const asList = (v) => (Array.isArray(v) ? v : []);
+
+  async function askBot(text) {
+    const b = state.bot;
+    const message = String(text || "").trim();
+    if (b.running || !message) return;
+    b.messages.push({ role: "user", text: message, at: new Date().toISOString() });
+    b.messages = b.messages.slice(-MAX_BOT_MESSAGES);
+    b.input = "";
+    b.running = true;
+    saveDraft();
+    render();
+    try {
+      const reply = await api("/api/bot", { message, ...b.fields, requirements: filledRows("requirements"), testCases: filledRows("testCases"), executions: filledRows("executions") });
+      b.messages.push({ role: "bot", text: reply.text, card: reply.card, requirement: reply.requirement, story: reply.intent === "assess" ? message : undefined, at: new Date().toISOString(), fresh: true });
+    } catch (error) {
+      b.messages.push({ role: "bot", text: error.message, failed: true, at: new Date().toISOString(), fresh: true });
+    }
+    b.messages = b.messages.slice(-MAX_BOT_MESSAGES);
+    b.running = false;
+    saveDraft();
+    render();
+  }
+
+  // Add the assessed story to the Requirements tab so later answers include it.
+  function trackStory(msg) {
+    if (msg.tracked || !msg.requirement) return;
+    const req = msg.requirement;
+    const reqId = nextStoryReqId();
+    state.data.requirements.push({
+      req_id: reqId,
+      module: req.module,
+      description: req.description,
+      priority: PRIORITIES.includes(req.priority) ? req.priority : "P3",
+      platform: req.platform,
+      acceptance_criteria: req.acceptance_criteria,
+    });
+    msg.tracked = reqId;
+    saveDraft();
+    render();
+  }
+
+  function draftFromBot(msg) {
+    const req = msg.requirement || {};
+    state.story.fields = { story: msg.story || req.description || "", acceptanceCriteria: msg.story ? "" : req.acceptance_criteria || "", module: req.module || "", platform: req.platform || "", priority: PRIORITIES.includes(req.priority) ? req.priority : "P3" };
+    saveDraft();
+    state.tab = "story";
+    generateFromStory(msg.tracked || undefined);
+  }
+
+  const bandOf = (score) => (score >= 70 ? "Critical" : score >= 50 ? "High" : score >= 30 ? "Medium" : "Low");
+
+  function botList(title, items, className = "") {
+    return items.length ? h("div", { class: `bot-block ${className}` }, h("h5", {}, title), items) : "";
+  }
+
+  function assessmentCard(msg) {
+    const c = msg.card;
+    const risk = c.risk || { score: 0, band: "Low", factors: [] };
+    const reqIdText = (x) => h("span", { class: "strong" }, x);
+    const conflicts = asList(c.conflicts).map((x) =>
+      h(
+        "li",
+        {},
+        h("span", { class: `pill kind-${x.kind}` }, x.kind === "conflict" ? "Conflict" : x.kind === "duplicate" ? "Duplicate" : "Overlap"),
+        " with ",
+        reqIdText(x.storyId),
+        h("div", { class: "quote" }, `New: ${x.newCriterion}`),
+        h("div", { class: "quote" }, `Tracked: ${x.existingCriterion}`),
+        x.detail ? h("div", { class: "muted" }, x.detail) : ""
+      )
+    );
+    const related = asList(c.related).map((x) =>
+      h(
+        "li",
+        {},
+        reqIdText(x.reqId),
+        ` (${x.module}) `,
+        h("span", { class: `pill band-${x.band}` }, `${x.score} ${x.band}`),
+        h("span", { class: "muted" }, ` ${x.relatedness}% alike, ${x.tests} test case(s)${x.failing ? `, ${x.failing} failing` : ""}${x.shared && x.shared.length ? `, shares: ${x.shared.join(", ")}` : ""}`)
+      )
+    );
+    const regression = asList(c.regression).map((x) => h("li", {}, reqIdText(x.tcId), " ", statusPill(x.status), " ", x.title, h("div", { class: "muted" }, x.reason)));
+    return h(
+      "div",
+      { class: "assess" },
+      h(
+        "div",
+        { class: "assess-head" },
+        h("div", { class: `gauge band-${risk.band}`, "aria-label": `Risk ${risk.score} of 100, ${risk.band}` }, h("span", { class: "gauge-score" }, String(risk.score)), h("span", { class: "gauge-of" }, "/ 100")),
+        h(
+          "div",
+          {},
+          h("div", { class: "assess-band" }, `${risk.band} risk`),
+          h("div", { class: "muted" }, `${c.newTestCases || 0} new test case(s) needed${c.derived ? "; acceptance criteria were derived from the story" : ""}`),
+          c.moduleFrom ? h("div", { class: "muted" }, `Module taken from ${c.moduleFrom}`) : ""
+        )
+      ),
+      h(
+        "div",
+        { class: "factors" },
+        asList(risk.factors).map((f) =>
+          h(
+            "div",
+            { class: "factor" },
+            h("div", { class: "factor-top" }, h("span", { class: "strong" }, f.label), h("span", { class: "muted" }, `${f.points} / ${f.max}`)),
+            h("div", { class: `meter tone-${bandOf((f.points / f.max) * 100)}` }, h("span", { style: `width:${f.max ? Math.round((f.points / f.max) * 100) : 0}%` })),
+            h("div", { class: "muted" }, f.detail)
+          )
+        )
+      ),
+      botList("Conflicts with tracked stories", conflicts.length ? [h("ul", { class: "plain" }, conflicts)] : [], "bot-conflicts"),
+      botList("Related tracked stories", related.length ? [h("ul", { class: "plain" }, related)] : []),
+      botList(`Existing test cases to re-run (${c.regressionTotal || regression.length})`, regression.length ? [h("ul", { class: "plain" }, regression)] : []),
+      botList("Questions for the product owner", asList(c.questions).length ? [h("ul", { class: "plain" }, asList(c.questions).map((q) => h("li", {}, q)))] : []),
+      botList("Next actions", asList(c.actions).length ? [h("ol", { class: "plain-ol" }, asList(c.actions).map((a) => h("li", {}, a)))] : []),
+      msg.requirement
+        ? h(
+            "div",
+            { class: "toolbar" },
+            h("button", { class: "btn primary", disabled: Boolean(msg.tracked), onclick: () => trackStory(msg) }, msg.tracked ? `Tracked as ${msg.tracked}` : "Track this story"),
+            h("button", { class: "btn", onclick: () => draftFromBot(msg) }, "Draft test cases")
+          )
+        : ""
+    );
+  }
+
+  function tableAnswerCard(c) {
+    const columns = asList(c.columns);
+    return h(
+      "div",
+      { class: "bot-table" },
+      h("h5", {}, c.title),
+      h("div", { class: "table-wrap" }, h("table", { class: "result" }, h("thead", {}, h("tr", {}, columns.map((t) => h("th", {}, t)))), h("tbody", {}, asList(c.rows).map((row) => h("tr", {}, asList(row).map((cell) => h("td", { class: "pre" }, String(cell)))))))),
+      c.note ? h("p", { class: "muted" }, c.note) : ""
+    );
+  }
+
+  const clock = (at) => (at ? new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+  const botAvatar = (large) => h("div", { class: `avatar${large ? " lg" : ""}`, "aria-hidden": "true" }, h("span", {}));
+
+  function botMessage(msg) {
+    const card = msg.card && msg.card.type === "assessment" ? assessmentCard(msg) : msg.card && msg.card.type === "table" ? tableAnswerCard(msg.card) : "";
+    const meta = [msg.role === "bot" ? "Risk Bot" : "You", clock(msg.at)].filter(Boolean).join(" \u00b7 ");
+    return h(
+      "div",
+      { class: `msg msg-${msg.role}${msg.failed ? " failed" : ""}${msg.fresh ? " fresh" : ""}` },
+      msg.role === "bot" ? botAvatar() : "",
+      h("div", { class: "msg-body" }, h("div", { class: "bubble" }, h("div", { class: "msg-text pre" }, msg.text), card), h("div", { class: "msg-meta" }, meta))
+    );
+  }
+
+  // Shown while the bot works: shimmering placeholder lines instead of a plain spinner.
+  function thinkingBubble(counts) {
+    return h(
+      "div",
+      { class: "msg msg-bot thinking", role: "status" },
+      botAvatar(),
+      h(
+        "div",
+        { class: "msg-body" },
+        h("div", { class: "bubble skeleton" }, h("div", { class: "sk-line w1" }), h("div", { class: "sk-line w2" }), h("div", { class: "sk-line w3" }), h("div", { class: "sk-label" }, `Checking ${counts[0][0]} ${counts[0][1]}, ${counts[1][0]} test cases and ${counts[2][0]} results`))
+      )
+    );
+  }
+
+  function renderBot() {
+    const b = state.bot;
+    const panel = $("panel-bot");
+    refreshDatalists();
+    const counts = [
+      [filledRows("requirements").length, filledRows("requirements").length === 1 ? "story" : "stories"],
+      [filledRows("testCases").length, "test cases"],
+      [filledRows("executions").length, "execution results"],
+    ];
+    const bind = (el, key) => {
+      el.value = b.fields[key];
+      el.addEventListener("input", () => {
+        b.fields[key] = el.value;
+        saveDraft();
+      });
+      return el;
+    };
+    const input = h("textarea", { id: "bot-input", rows: "3", placeholder: "Paste a new user story (add \"Acceptance Criteria:\" and the criteria on new lines), or ask a question such as: Which stories are riskiest?" });
+    input.value = b.input;
+    input.addEventListener("input", () => (b.input = input.value));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        askBot(input.value);
+      }
+    });
+    const priority = bind(h("select", { id: "bot-priority", "aria-label": "Priority" }, [h("option", { value: "" }, "Priority: auto"), ...PRIORITIES.map((p) => h("option", { value: p }, p))]), "priority");
+
+    const greeting = h("div", { class: "msg msg-bot" }, botAvatar(), h("div", { class: "msg-body" }, h("div", { class: "bubble" }, h("div", { class: "msg-text pre" }, counts[0][0] ? `Hi. I am tracking ${counts[0][0]} ${counts[0][1]} with ${counts[1][0]} test cases. Paste a new story and I will score its risk, or ask me which stories are riskiest.` : "Hi. I track your user stories and test cases and tell you how risky a new story is. Add your stories in the Requirements tab and their test cases in the Test Cases tab (import the Excel file), then paste a new story here."))));
+    const chat = h("div", { class: "chat", id: "bot-chat", role: "log", "aria-live": "polite" }, greeting, b.messages.map(botMessage), b.running ? thinkingBubble(counts) : "");
+
+    panel.replaceChildren(
+      h(
+        "div",
+        { class: "bot-head" },
+        botAvatar(true),
+        h(
+          "div",
+          { class: "bot-title" },
+          h("h2", {}, "Risk Bot"),
+          h("p", { class: "hint" }, h("span", { class: `status-dot${b.running ? " busy" : ""}`, "aria-hidden": "true" }), b.running ? "Analysing against your tracked data..." : "Ready. Answers use only the stories and test cases in your tabs, on this computer.")
+        )
+      ),
+      h(
+        "div",
+        { class: "bot-know" },
+        counts.map(([n, label]) => h("span", { class: "pill know" }, h("strong", {}, String(n)), ` ${label}`)),
+        h("span", { class: "spacer" }),
+        b.messages.length
+          ? h("button", { class: "btn link", onclick: () => {
+              b.messages = [];
+              saveDraft();
+              render();
+            } }, "Clear chat")
+          : ""
+      ),
+      chat,
+      h("div", { class: "chips" }, BOT_PROMPTS.map((p) => h("button", { class: "chip", disabled: b.running, onclick: () => askBot(p) }, p))),
+      h(
+        "div",
+        { class: "bot-compose" },
+        input,
+        h("div", { class: "bot-options" }, bind(h("input", { id: "bot-module", type: "text", list: "dl-modules", placeholder: "Module (optional)", "aria-label": "Module" }), "module"), bind(h("input", { id: "bot-platform", type: "text", placeholder: "Platforms (optional)", "aria-label": "Platforms" }), "platform"), priority, h("button", { class: "btn primary", id: "bot-send", disabled: b.running, onclick: () => askBot(input.value) }, b.running ? "Thinking..." : "Send")),
+        h("div", { class: "note muted" }, "Enter sends. Shift+Enter adds a new line. Module, platforms and priority apply to a new story only.")
+      )
+    );
+    // Show the start of the newest answer (its score is at the top); while waiting, show the end of the chat.
+    const last = chat.lastElementChild;
+    chat.scrollTop = !b.running && last && last.classList.contains("msg-bot") && b.messages.length ? Math.max(0, last.offsetTop - 8) : chat.scrollHeight;
+    b.messages.forEach((m) => delete m.fresh); // the sheen plays once, on the first render of an answer
+    if (!b.running) input.focus({ preventScroll: true });
   }
 
   // ---------- start ----------

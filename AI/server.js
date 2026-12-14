@@ -22,6 +22,9 @@ const { canonicalizeRows, deriveExecutions, chooseSheet } = require("./utilities
 const { createLlmClient } = require("./utilities/llmClient");
 const { draftDefects } = require("./utilities/defectDrafts");
 const { diffCriteria } = require("./utilities/requirementDiff");
+const { buildTraceability } = require("./utilities/traceability");
+const { assessNewStory, portfolioOverview, coverageGaps, failingTests, storyDetail } = require("./utilities/storyRisk");
+const { Bm25Index } = require("./rag/retriever");
 const { splitLines, numbered, shape, statement, splitTrigger } = require("./utilities/testCaseStyle");
 
 const HOST = "127.0.0.1";
@@ -221,7 +224,8 @@ function clip(value, max) {
   return String(value === undefined || value === null ? "" : value).trim().slice(0, max);
 }
 
-async function handleStory(body) {
+// Turns the story box (and optional criteria box) into a requirement row. Shared by the story and bot endpoints.
+function prepareStory(body, reqId) {
   let story = clip(body.story, MAX_STORY_LENGTH);
   if (!story) throw new HttpError(400, "Enter a user story first.");
   let criteriaText = clip(body.acceptanceCriteria, MAX_STORY_LENGTH);
@@ -234,7 +238,6 @@ async function handleStory(body) {
   const derived = !criteriaText;
   if (derived) criteriaText = deriveCriteria(story).join("\n");
 
-  const reqId = /^[A-Za-z0-9_.-]{1,40}$/.test(String(body.reqId || "")) ? body.reqId : "US-001";
   const priority = /^P[1-4]$/.test(String(body.priority || "")) ? body.priority : "P3";
   const requirement = {
     req_id: reqId,
@@ -244,6 +247,12 @@ async function handleStory(body) {
     platform: clip(body.platform, 100),
     acceptance_criteria: criteriaText,
   };
+  return { requirement, derived };
+}
+
+async function handleStory(body) {
+  const reqId = /^[A-Za-z0-9_.-]{1,40}$/.test(String(body.reqId || "")) ? body.reqId : "US-001";
+  const { requirement, derived } = prepareStory(body, reqId);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qa-story-"));
   try {
@@ -288,6 +297,156 @@ async function handleStory(body) {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true }); // temporary working files only
   }
+}
+
+// ---------- risk bot: answers about the tracked stories and scores a new story against them ----------
+const BOT_STORY_SHAPE = /\bas an?\b[\s\S]{3,}\bi\s+(?:want|need|would like|wish)\b/i;
+const BOT_LONG_MESSAGE_WORDS = 25;
+const BOT_MIN_STORY_WORDS = 5;
+const BOT_MODULE_MIN_COVERAGE = 0.35; // how alike a tracked story must be for the bot to borrow its module
+const BOT_MAX_ROWS = 10;
+const BOT_HELP =
+  "I keep track of the stories and test cases in your Requirements and Test Cases tabs. Paste a new user story and I will tell you how risky it is, " +
+  "which tracked stories it touches, where its wording conflicts with them and which existing tests to re-run. " +
+  "You can also ask: which stories are riskiest, what is untested, what is failing, or about a story by its id (for example US-003).";
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function detectBotIntent(message, requirements) {
+  const words = message.split(/\s+/).filter(Boolean).length;
+  if (BOT_STORY_SHAPE.test(message) || /acceptance criteria\s*:/i.test(message) || words >= BOT_LONG_MESSAGE_WORDS) return { name: "assess" };
+  const mentioned = requirements
+    .map((r) => r.req_id)
+    .filter((id) => new RegExp(`(^|[^A-Za-z0-9])${escapeRegExp(id)}([^A-Za-z0-9]|$)`, "i").test(message))
+    .sort((a, b) => b.length - a.length);
+  if (mentioned.length) return { name: "story", reqId: mentioned[0] };
+  if (words <= 6 && /\b(help|hello|hi|hey|what can you do)\b/i.test(message)) return { name: "help" };
+  if (/\b(riskiest|highest risk|top risk|risky|risk|portfolio|overall|summary|status|overview)\b/i.test(message)) return { name: "portfolio" };
+  if (/\b(untested|not covered|uncovered|gaps?|missing tests?|no tests?)\b/i.test(message)) return { name: "gaps" };
+  if (/\b(fail(?:ed|ing|s)?|broken)\b/i.test(message)) return { name: "failing" };
+  if (words >= BOT_MIN_STORY_WORDS) return { name: "assess" };
+  return { name: "help" };
+}
+
+// Runs the whole pipeline on the tracked stories (plus the new one, when given) in a temporary folder.
+async function analysePortfolio(data, extraRequirement) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qa-bot-"));
+  try {
+    const files = {};
+    const tables = { ...data, requirements: extraRequirement ? [...data.requirements, extraRequirement] : data.requirements };
+    Object.keys(TABLES).forEach((name) => {
+      if (!tables[name].length && name !== "testCases") return;
+      files[name] = path.join(dir, TABLES[name].file);
+      writeCsv(files[name], tables[name], TABLES[name].columns);
+    });
+    try {
+      return await runPipeline({
+        requirementsFile: files.requirements,
+        testCasesFile: files.testCases,
+        executionsFile: files.executions,
+        defectsFile: files.defects,
+        allowEmptyTestCases: true,
+        outDir: path.join(dir, "out"),
+      });
+    } catch (error) {
+      throw new HttpError(400, `The agent could not process this data: ${error.message}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true }); // temporary working files only
+  }
+}
+
+// A story without a module borrows the module of the tracked story it most resembles.
+function inferModule(requirements, text) {
+  if (!requirements.length) return { module: "", from: "" };
+  const index = new Bm25Index(requirements.map((r) => ({ id: r.req_id, text: `${r.module} ${r.description} ${r.acceptance_criteria}`, meta: r })));
+  const best = index.search(text, 1)[0];
+  return best && best.coverage >= BOT_MODULE_MIN_COVERAGE ? { module: best.doc.meta.module, from: best.doc.meta.req_id } : { module: "", from: "" };
+}
+
+const tableCard = (title, columns, rows, note = "") => ({ type: "table", title, columns, rows, note });
+
+async function handleBot(body) {
+  const message = clip(body.message, MAX_STORY_LENGTH);
+  if (!message) throw new HttpError(400, "Type a message first.");
+  const data = {};
+  Object.keys(TABLES).forEach((name) => {
+    data[name] = sanitizeTable(name, body[name]);
+  });
+  const intent = detectBotIntent(message, data.requirements);
+  const known = `${data.requirements.length} stor${data.requirements.length === 1 ? "y" : "ies"} and ${data.testCases.length} test case(s)`;
+
+  if (intent.name === "help") return { intent: "help", text: BOT_HELP, known };
+
+  if (intent.name === "assess") {
+    let newId = "NEW-STORY";
+    for (let n = 2; data.requirements.some((r) => r.req_id === newId); n++) newId = `NEW-STORY-${n}`;
+    let module = clip(body.module, 100);
+    let borrowed = { module: "", from: "" };
+    if (!module) {
+      borrowed = inferModule(data.requirements, message);
+      module = borrowed.module;
+    }
+    const { requirement, derived } = prepareStory({ ...body, story: message, module }, newId);
+    const ctx = await analysePortfolio(data, requirement);
+    const assessment = assessNewStory(ctx, newId, { derived });
+    const tracked = data.requirements.length;
+    const { score, band } = assessment.risk;
+    const lead = assessment.risk.factors.filter((f) => f.points > 0).sort((a, b) => b.points - a.points).slice(0, 2).map((f) => f.label.toLowerCase());
+    return {
+      intent: "assess",
+      known,
+      text:
+        `I compared this story with ${tracked} tracked stor${tracked === 1 ? "y" : "ies"}. Risk: ${score} of 100 (${band})` +
+        `${lead.length ? `, mainly from ${lead.join(" and ")}` : ""}.` +
+        `${assessment.related.length ? ` It touches ${assessment.related.map((r) => r.reqId).slice(0, 3).join(", ")}.` : ""}`,
+      requirement: { module: requirement.module, description: requirement.description, priority: requirement.priority, platform: requirement.platform, acceptance_criteria: requirement.acceptance_criteria },
+      card: { type: "assessment", derived, moduleFrom: borrowed.from && !clip(body.module, 100) ? borrowed.from : "", ...assessment },
+    };
+  }
+
+  if (!data.requirements.length) {
+    return { intent: intent.name, known, text: "I do not track any stories yet. Import or add your stories in the Requirements tab and their test cases in the Test Cases tab, then ask me again." };
+  }
+  const ctx = await analysePortfolio(data);
+
+  if (intent.name === "portfolio") {
+    const overview = portfolioOverview(ctx);
+    const top = overview.stories.slice(0, 3).map((s) => `${s.reqId} (${s.score}, ${s.band})`).join(", ");
+    return {
+      intent: "portfolio",
+      known,
+      text: `${overview.stories.length} tracked stories, ${overview.tests} test cases. ${overview.highRisk} ${overview.highRisk === 1 ? "is" : "are"} High or Critical risk and ${overview.failing} test case(s) failed in the latest run. Riskiest: ${top}.`,
+      card: tableCard("Stories by risk", ["Story", "Module", "Risk", "Coverage", "Tests", "Failing"], overview.stories.slice(0, BOT_MAX_ROWS).map((s) => [s.reqId, s.module, `${s.score} ${s.band}`, `${s.coveragePct}%`, s.tests, s.failing])),
+    };
+  }
+  if (intent.name === "gaps") {
+    const gaps = coverageGaps(ctx, BOT_MAX_ROWS);
+    return {
+      intent: "gaps",
+      known,
+      text: gaps.total ? `${gaps.total} acceptance criteria have no complete test coverage. The riskiest stories come first.` : "Every acceptance criterion has at least one test case.",
+      card: gaps.total ? tableCard("Criteria without full coverage", ["Story", "Criterion", "Coverage"], gaps.items.map((g) => [g.reqId, g.criterion, g.status]), gaps.total > gaps.items.length ? `Showing ${gaps.items.length} of ${gaps.total}. The Traceability tab in Results lists all of them.` : "") : undefined,
+    };
+  }
+  if (intent.name === "failing") {
+    const failing = failingTests(ctx);
+    return {
+      intent: "failing",
+      known,
+      text: failing.length ? `${failing.length} test case(s) failed in the latest run.` : "No test case failed in the latest run.",
+      card: failing.length ? tableCard("Failing test cases", ["Test case", "Title", "Story", "Defect"], failing.slice(0, BOT_MAX_ROWS).map((f) => [f.tcId, f.title, f.reqIds.join(", ") || "-", f.defect || "-"])) : undefined,
+    };
+  }
+  // intent.name === "story"
+  const detail = storyDetail(ctx, intent.reqId);
+  if (!detail) return { intent: "story", known, text: `I could not find ${intent.reqId} in the tracked stories.` };
+  return {
+    intent: "story",
+    known,
+    text: `${detail.reqId} (${detail.module}, ${detail.priority}): risk ${detail.score} (${detail.band}), ${detail.failing} failing test case(s).${detail.evidence[0] ? ` ${detail.evidence[0]}` : ""}`,
+    card: tableCard(`${detail.reqId} acceptance criteria`, ["Criterion", "Coverage", "Test cases"], detail.criteria.slice(0, BOT_MAX_ROWS * 2).map((c) => [c.criterion, c.status, c.tests.join(", ") || "-"])),
+  };
 }
 
 // ---------- Excel export ----------
@@ -498,6 +657,7 @@ async function handleRun(body) {
     suggestions,
     quality: shapeQuality(ctx),
     defects: draftDefects(ctx),
+    traceability: buildTraceability(ctx),
     risks: ctx.state.risks.slice(0, 10).map((r) => ({ reqId: r.reqId, area: r.area, module: r.module, score: r.score, band: r.band, evidence: r.evidence })),
     criticIssues: ctx.state.criticIssues,
   };
@@ -584,6 +744,7 @@ function createServer() {
       if (req.method === "POST" && route === "/api/run") return sendJson(res, 200, await handleRun(await readJsonBody(req)));
       if (req.method === "POST" && route === "/api/story") return sendJson(res, 200, await handleStory(await readJsonBody(req)));
       if (req.method === "POST" && route === "/api/impact") return sendJson(res, 200, await handleImpact(await readJsonBody(req)));
+      if (req.method === "POST" && route === "/api/bot") return sendJson(res, 200, await handleBot(await readJsonBody(req)));
       if (req.method === "POST" && route === "/api/export") {
         const { fileName, buffer } = handleExport(await readJsonBody(req));
         res.writeHead(200, baseHeaders({ "Content-Type": XLSX_TYPE, "Content-Disposition": `attachment; filename="${fileName}"` }));

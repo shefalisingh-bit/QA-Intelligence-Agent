@@ -107,6 +107,18 @@ Local web UI (enter data by hand, import/export CSV, run the agent, view results
    are missing from the steps and expected result; AI/agents/testSuiteAuditor.js) and "Defect drafts" for failed test cases
    (AI/utilities/defectDrafts.js). Defect drafts use only facts from the inputs: the actual result is left for the tester,
    and an existing defect id from the execution results is only referenced. Both can be downloaded as Excel.
+   Results > Traceability is the requirements traceability matrix (AI/utilities/traceability.js): one row per acceptance
+   criterion with its coverage, the test cases that check it, their latest status and defect ids, a per-story roll-up with
+   risk, and the test cases that trace to no criterion. It is built from the Requirements, Test Cases and Execution Results
+   tabs (it is not the same as Execution Results, which only lists runs) and downloads as Excel.
+   Risk Bot tab (API: POST /api/bot; AI/utilities/storyRisk.js): import your tracked stories (Requirements tab) and their
+   test cases and results, then paste a new story. The bot scores it 0-100 from six weighted factors (business impact 25,
+   risky neighbours 25, requirement quality 20, size and reach 12, test effort 8, wording conflicts 10) and shows the evidence,
+   related tracked stories, wording conflicts or duplicates (for example 3 seconds vs 5 seconds), existing test cases to
+   re-run, questions for the product owner and next actions. It also answers "which stories are riskiest", "what is
+   failing" and "which criteria have no tests", and a story can be tracked or turned into test cases from the answer.
+   The bot's memory is the data in your tabs, sent with every question; nothing is stored on the server and no model is
+   trained. The weights are in WEIGHTS in AI/utilities/storyRisk.js.
    Defect history and the release budget are optional and CLI-only (--defects, --testers, --days, --minutes-per-day);
    the UI uses the defaults.
 4. Each run is saved under AI/reports/runs/<run id>/ (inputs, report and CSVs). The server listens on 127.0.0.1 only.
